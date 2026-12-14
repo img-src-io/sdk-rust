@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Auto-generated Rust SDK for the [img-src](https://img-src.io) image processing and delivery API. Generated from the OpenAPI specification using [OpenAPI Generator v7.19.0](https://openapi-generator.tech). Direct code changes to generated files will be overwritten on regeneration.
+Rust SDK for the [img-src](https://img-src.io) image processing and delivery API. It was bootstrapped from the OpenAPI specification with [OpenAPI Generator v7.19.0](https://openapi-generator.tech) and is now maintained manually: edit the source directly and do not re-run the generator over it.
 
 ## Commands
 
@@ -51,17 +51,14 @@ All API functions are async, take `&Configuration` as first argument, and return
 - **File upload**: Multipart form via `reqwest::multipart::Form` with `tokio::fs::File`
 - **TLS features**: `native-tls` (default) or `rustls-tls`
 
-## Code Generation
+## Generator History
 
-- Generator: OpenAPI Generator v7.19.0 (version tracked in `.openapi-generator/VERSION`)
-- Generated file manifest: `.openapi-generator/FILES`
-- Files protected from regeneration: `.openapi-generator-ignore`
-- Source spec: `api/openapi.json` in the parent img-src repository
-- API changes should be made to the OpenAPI spec, not directly to this SDK
+- `.openapi-generator/` (`VERSION`, `FILES`) and `.openapi-generator-ignore` record the original OpenAPI Generator v7.19.0 run. They are history, not a build step.
+- Source spec: `api/openapi.json` in the main img-src repository. API changes start there; mirror them here by hand.
 
-### Post-Generation Fix: Required-Nullable Fields
+### Required-Nullable Fields
 
-OpenAPI Generator adds `skip_serializing_if = "Option::is_none"` to all `Option<T>` fields. For fields marked `required: true, nullable: true` in the spec, this is incorrect — they must serialize as `null`, not be omitted. After regeneration, remove `skip_serializing_if` from these fields:
+The generator put `skip_serializing_if = "Option::is_none"` on every `Option<T>` field. Fields marked `required: true, nullable: true` in the spec must serialize as `null` instead of being omitted, so these fields must not carry it:
 
 - `src/models/plan_limits.rs` — all 5 fields
 - `src/models/preset.rs` — `description`

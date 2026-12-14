@@ -280,7 +280,7 @@ This SDK is in beta, and there may be breaking changes between versions without 
 
 ## Contributions
 
-While we value open-source contributions to this SDK, this library is generated programmatically. Any manual changes added to internal files will be overwritten on the next generation. We look forward to hearing your feedback. Feel free to open a PR or an issue with a proof of concept and we'll do our best to include it in a future release.
+Contributions are welcome. The crate was bootstrapped with OpenAPI Generator and is now maintained by hand, so open a PR against the source directly or file an issue.
 
 ## Author
 
