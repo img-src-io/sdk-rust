@@ -1,289 +1,170 @@
 # img-src Rust SDK
 
-Developer-friendly & type-safe Rust SDK specifically catered to leverage *img-src* API.
+Rust client for the [img-src](https://img-src.io) image processing and delivery API.
 
 [![Crates.io](https://img.shields.io/crates/v/img_src?style=for-the-badge&logo=rust&logoColor=white&label=crates.io&color=e6590a&labelColor=2b2d42)](https://crates.io/crates/img_src)
 [![docs.rs](https://img.shields.io/docsrs/img_src?style=for-the-badge&logo=docs.rs&logoColor=white&label=docs.rs&color=1a73e8&labelColor=2b2d42)](https://docs.rs/img_src)
 [![License: MIT](https://img.shields.io/badge/LICENSE_//_MIT-3b5bdb?style=for-the-badge&labelColor=eff6ff)](https://opensource.org/licenses/MIT)
 
-<br /><br />
+img-src stores your original images and serves resized and converted versions
+(WebP, AVIF, JPEG, PNG, JPEG XL) from its CDN, driven by URL parameters. This
+crate wraps the management API: upload, list, search and delete images, create
+signed URLs for private images, manage transformation presets, and read
+settings and usage.
 
-<!-- Start Summary [summary] -->
-## Summary
-
-img-src API: Image processing and delivery API.
-
-A serverless image processing and delivery API built on Cloudflare Workers with parameter-driven image transformation and on-demand transcoding.
-
-## Features
-
-- **Image Upload**: Store original images in R2 with SHA256-based deduplication
-- **On-Demand Transformation**: Resize, crop, and convert images via URL parameters
-- **Format Conversion**: WebP, AVIF, JPEG, PNG output formats
-- **Path Organization**: Organize images into folders with multiple paths per image
-- **CDN Caching**: Automatic edge caching for transformed images
-
-## Authentication
-
-Authenticate using API Keys with `imgsrc_` prefix. Create your API key at https://img-src.io/settings
-
-## Rate Limiting
-
-- **Free Plan**: 100 requests/minute
-- **Pro Plan**: 500 requests/minute
-
-Rate limit headers are included in all responses.
-<!-- End Summary [summary] -->
-
-<!-- Start Table of Contents [toc] -->
-## Table of Contents
-<!-- $toc-max-depth=2 -->
-* [img-src Rust SDK](#img-src-rust-sdk)
-  * [Features](#features)
-  * [Authentication](#authentication)
-  * [Rate Limiting](#rate-limiting)
-  * [SDK Installation](#sdk-installation)
-  * [SDK Example Usage](#sdk-example-usage)
-  * [Authentication](#authentication-1)
-  * [Available Resources and Operations](#available-resources-and-operations)
-  * [Error Handling](#error-handling)
-  * [Server Selection](#server-selection)
-  * [Custom HTTP Client](#custom-http-client)
-* [Development](#development)
-  * [Maturity](#maturity)
-  * [Contributions](#contributions)
-
-<!-- End Table of Contents [toc] -->
-
-<!-- Start SDK Installation [installation] -->
-## SDK Installation
-
-Add the SDK as a dependency to your `Cargo.toml`:
+## Installation
 
 ```toml
 [dependencies]
-img_src = "0.2.0"
+img_src = "0.4"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Or install via cargo:
+The crate needs Rust 1.85 or newer and a Tokio runtime. TLS uses `native-tls`
+by default; to use rustls instead:
 
-```bash
-cargo add img_src
+```toml
+img_src = { version = "0.4", default-features = false, features = ["rustls-tls"] }
 ```
-<!-- End SDK Installation [installation] -->
 
-<!-- Start SDK Example Usage [usage] -->
-## SDK Example Usage
+## Usage
 
-### Upload and Transform Images
+Create an API key (prefix `imgsrc_`) at <https://img-src.io/settings> and set it
+as the bearer token. Every operation is an async function that takes the
+configuration first.
 
-```rust
+```rust,no_run
 use img_src::apis::configuration::Configuration;
 use img_src::apis::images_api;
-use std::env;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create API key at https://img-src.io/settings
-    let mut config = Configuration::new();
-    config.bearer_access_token = Some(env::var("IMGSRC_API_KEY")?);
-
-    // List images
-    let images = images_api::list_images(&config, Some(20), None, None).await?;
-    println!("Total: {:?} images", images.total);
-
-    // Access with transformations via CDN
-    // https://img-src.io/i/{username}/photos/2024/photo.webp?w=800&h=600&fit=cover&q=85
-
-    Ok(())
-}
-```
-<!-- End SDK Example Usage [usage] -->
-
-<!-- Start Authentication [security] -->
-## Authentication
-
-### Per-Client Security Schemes
-
-This SDK supports the following security scheme globally:
-
-| Name         | Type | Scheme      |
-| ------------ | ---- | ----------- |
-| `BearerAuth` | http | HTTP Bearer |
-
-You can configure it by setting the `bearer_access_token` field in the `Configuration` struct. For example:
-
-```rust
-use img_src::apis::configuration::Configuration;
-use img_src::apis::settings_api;
+use img_src::models::Visibility;
+use std::path::Path;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = Configuration::new();
-    config.bearer_access_token = Some(env::var("IMGSRC_API_KEY")?);
+    config.bearer_access_token = Some(std::env::var("IMGSRC_API_KEY")?);
 
-    let settings = settings_api::get_settings(&config).await?;
-    println!("{:?}", settings);
+    // `target_path` is a folder: this stores the image as blog/2024/photo.jpg.
+    let uploaded = images_api::upload_image(
+        &config,
+        Path::new("photo.jpg"),
+        Some("blog/2024"),
+        Some(Visibility::Public),
+    )
+    .await?;
+    println!("{} -> {}", uploaded.id, uploaded.available_formats.webp);
 
+    // List the folder's images, 20 at a time.
+    let page = images_api::list_images(&config, Some(20), None, Some("blog/2024")).await?;
+    println!("{} images, more: {}", page.total, page.has_more);
+
+    // Serve it resized through the CDN:
+    // https://img-src.io/i/{username}/blog/2024/photo.webp?w=800&h=600&fit=cover&q=85
     Ok(())
 }
 ```
 
-Create your API key at [https://img-src.io/settings](https://img-src.io/settings).
-<!-- End Authentication [security] -->
+## Operations
 
-<!-- Start Available Resources and Operations [operations] -->
-## Available Resources and Operations
+| Module | Function | Request |
+|--------|----------|---------|
+| [`images_api`](https://docs.rs/img_src/latest/img_src/apis/images_api/) | `upload_image` | `POST /api/v1/images` |
+| | `list_images` | `GET /api/v1/images` |
+| | `search_images` | `GET /api/v1/images/search` |
+| | `get_image` | `GET /api/v1/images/{id}` |
+| | `delete_image` | `DELETE /api/v1/images/{id}` |
+| | `create_signed_url` (Pro) | `POST /api/v1/images/{id}/signed-url` |
+| | `update_visibility` (Pro for private) | `PATCH /api/v1/images/{id}/visibility` |
+| | `delete_image_path` | `DELETE /api/v1/images/path/{username}/{filepath}` |
+| [`presets_api`](https://docs.rs/img_src/latest/img_src/apis/presets_api/) (Pro) | `list_presets` | `GET /api/v1/settings/presets` |
+| | `create_preset` | `POST /api/v1/settings/presets` |
+| | `get_preset` | `GET /api/v1/settings/presets/{id}` |
+| | `update_preset` | `PUT /api/v1/settings/presets/{id}` |
+| | `delete_preset` | `DELETE /api/v1/settings/presets/{name}` |
+| [`settings_api`](https://docs.rs/img_src/latest/img_src/apis/settings_api/) | `get_settings` | `GET /api/v1/settings` |
+| | `update_settings` | `PUT /api/v1/settings` |
+| [`usage_api`](https://docs.rs/img_src/latest/img_src/apis/usage_api/) | `get_usage` | `GET /api/v1/usage` |
+| [`health_api`](https://docs.rs/img_src/latest/img_src/apis/health_api/) | `health_check` | `GET /health` |
 
-<details open>
-<summary>Available methods</summary>
+Request and response types live in [`img_src::models`](https://docs.rs/img_src/latest/img_src/models/).
+API key management, passkeys, account deletion and subscription changes need a
+signed-in browser session, so this SDK does not include them.
 
-### [Images](docs/ImagesApi.md)
+In update requests, a field left as `None` is not changed. Fields that the API
+lets you clear take `Option<Option<T>>`: `Some(None)` sends `null`.
 
-* [upload_image](docs/ImagesApi.md#upload_image) - Upload image
-* [list_images](docs/ImagesApi.md#list_images) - List images
-* [search_images](docs/ImagesApi.md#search_images) - Search images
-* [get_image](docs/ImagesApi.md#get_image) - Get image metadata
-* [delete_image](docs/ImagesApi.md#delete_image) - Delete image
-* [create_signed_url](docs/ImagesApi.md#create_signed_url) - Create signed URL
-* [delete_image_path](docs/ImagesApi.md#delete_image_path) - Delete image path
+```rust,no_run
+# use img_src::apis::{configuration::Configuration, presets_api};
+# use img_src::models::UpdatePresetRequest;
+# async fn run(config: &Configuration) -> Result<(), Box<dyn std::error::Error>> {
+let request = UpdatePresetRequest {
+    description: Some(None), // clear the description
+    ..UpdatePresetRequest::new()
+};
+presets_api::update_preset(config, "preset-id", request).await?;
+# Ok(())
+# }
+```
 
-### [Presets](docs/PresetsApi.md)
-
-* [list_presets](docs/PresetsApi.md#list_presets) - List presets
-* [create_preset](docs/PresetsApi.md#create_preset) - Create preset
-* [get_preset](docs/PresetsApi.md#get_preset) - Get preset
-* [update_preset](docs/PresetsApi.md#update_preset) - Update preset
-* [delete_preset](docs/PresetsApi.md#delete_preset) - Delete preset
-
-### [Settings](docs/SettingsApi.md)
-
-* [get_settings](docs/SettingsApi.md#get_settings) - Get user settings
-* [update_settings](docs/SettingsApi.md#update_settings) - Update user settings
-
-### [Usage](docs/UsageApi.md)
-
-* [get_usage](docs/UsageApi.md#get_usage) - Get usage statistics
-
-</details>
-<!-- End Available Resources and Operations [operations] -->
-
-<!-- Start Error Handling [errors] -->
 ## Error Handling
 
-Handling errors in this SDK should largely match your expectations. All operations return a `Result` type, they will never panic.
+Operations return `Result<T, Error<E>>`, where `E` is the operation's error
+enum. An HTTP error becomes `Error::ResponseError`, which carries the status,
+headers, raw body and the body parsed into the variant for that status
+(`UnknownValue` for any status the operation does not document).
 
-By default, an API error will return `Error<T>`. You can handle errors using pattern matching:
-
-```rust
+```rust,no_run
 use img_src::apis::configuration::Configuration;
-use img_src::apis::settings_api;
+use img_src::apis::{images_api::{self, GetImageError}, Error};
 
 #[tokio::main]
 async fn main() {
     let mut config = Configuration::new();
-    config.bearer_access_token = Some("your_api_key".to_string());
+    config.bearer_access_token = Some("imgsrc_your_key".to_string());
 
-    match settings_api::get_settings(&config).await {
-        Ok(settings) => println!("Settings: {:?}", settings),
-        Err(e) => eprintln!("Error: {:?}", e),
+    match images_api::get_image(&config, "a1b2c3d4e5f6a7b8").await {
+        Ok(image) => println!("{:?}", image.urls.webp),
+        Err(Error::ResponseError(response)) => match response.entity {
+            Some(GetImageError::Status404(_)) => println!("no such image"),
+            Some(GetImageError::Status429(body)) => {
+                // The rate limit also sets Retry-After and X-RateLimit-* headers.
+                println!("rate limited until {:?}", body.error.retry_after);
+            }
+            _ => println!("HTTP {}: {}", response.status, response.content),
+        },
+        Err(other) => println!("request failed: {other}"),
     }
 }
 ```
-<!-- End Error Handling [errors] -->
 
-<!-- Start Server Selection [server] -->
-## Server Selection
+Every request is rate limited per account: 100 requests per minute on Free,
+500 on Pro.
 
-### Override Server URL Per-Client
+## Configuration
 
-The default server can be overridden globally by setting the `base_path` field in the `Configuration` struct. For example:
+`Configuration` holds the base URL (default `https://api.img-src.io`), the
+user agent, the API key and the `reqwest::Client`. Supply your own client for
+timeouts or proxies:
 
-```rust
+```rust,no_run
 use img_src::apis::configuration::Configuration;
-
-let mut config = Configuration::new();
-config.base_path = "https://api.img-src.io".to_string();
-config.bearer_access_token = Some("your_api_key".to_string());
-```
-<!-- End Server Selection [server] -->
-
-<!-- Start Custom HTTP Client [http-client] -->
-## Custom HTTP Client
-
-The Rust SDK makes API calls using [reqwest](https://docs.rs/reqwest/). You can customize the HTTP client by providing your own `reqwest::Client` instance:
-
-```rust
-use img_src::apis::configuration::Configuration;
-use reqwest::Client;
 use std::time::Duration;
 
-let http_client = Client::builder()
+let mut config = Configuration::new();
+config.client = reqwest::Client::builder()
     .timeout(Duration::from_secs(30))
     .build()
     .unwrap();
-
-let mut config = Configuration::new();
-config.client = http_client;
-config.bearer_access_token = Some("your_api_key".to_string());
+config.bearer_access_token = Some("imgsrc_your_key".to_string());
 ```
 
-This can be a convenient way to configure timeouts, proxies, custom headers, and other low-level configuration.
-<!-- End Custom HTTP Client [http-client] -->
+## Development
 
-## Documentation For Models
+This crate was first generated from the API's OpenAPI specification and is now
+maintained by hand. See [CONTRIBUTING.md](CONTRIBUTING.md). The crate is
+pre-1.0, so minor versions may contain breaking changes; pin the version you
+use.
 
-- [AvailableFormats](docs/AvailableFormats.md)
-- [CdnUrls](docs/CdnUrls.md)
-- [CreatePresetRequest](docs/CreatePresetRequest.md)
-- [CreateSignedUrlRequest](docs/CreateSignedUrlRequest.md)
-- [CreateSignedUrlRequestTransformation](docs/CreateSignedUrlRequestTransformation.md)
-- [CurrentPeriod](docs/CurrentPeriod.md)
-- [DeletePresetResponse](docs/DeletePresetResponse.md)
-- [DeleteResponse](docs/DeleteResponse.md)
-- [ErrorDetail](docs/ErrorDetail.md)
-- [ErrorResponse](docs/ErrorResponse.md)
-- [FolderItem](docs/FolderItem.md)
-- [HateoasLinks](docs/HateoasLinks.md)
-- [ImageDimensions](docs/ImageDimensions.md)
-- [ImageListItem](docs/ImageListItem.md)
-- [ImageListResponse](docs/ImageListResponse.md)
-- [ImageMetadata](docs/ImageMetadata.md)
-- [ListPresetsResponse](docs/ListPresetsResponse.md)
-- [MetadataResponse](docs/MetadataResponse.md)
-- [PathDeleteResponse](docs/PathDeleteResponse.md)
-- [PlanLimits](docs/PlanLimits.md)
-- [Preset](docs/Preset.md)
-- [SearchResponse](docs/SearchResponse.md)
-- [SearchResult](docs/SearchResult.md)
-- [SettingsResponse](docs/SettingsResponse.md)
-- [SettingsUpdateResponse](docs/SettingsUpdateResponse.md)
-- [SignedUrlResponse](docs/SignedUrlResponse.md)
-- [UpdatePresetRequest](docs/UpdatePresetRequest.md)
-- [UpdateSettingsRequest](docs/UpdateSettingsRequest.md)
-- [UploadResponse](docs/UploadResponse.md)
-- [UsageResponse](docs/UsageResponse.md)
-- [UserSettings](docs/UserSettings.md)
-
-
-To get access to the crate's generated documentation, use:
-
-```bash
-cargo doc --open
-```
-
-# Development
-
-## Maturity
-
-This SDK is in beta, and there may be breaking changes between versions without a major version update. Therefore, we recommend pinning usage to a specific package version. This way, you can install the same version each time without breaking changes unless you are intentionally looking for the latest version.
-
-## Contributions
-
-Contributions are welcome. The crate was bootstrapped with OpenAPI Generator and is now maintained by hand, so open a PR against the source directly or file an issue.
-
-## Author
-
-[![Taehun](https://github.com/Taehun.png?size=50)](https://github.com/Taehun)
-
-For more information, please visit [https://docs.img-src.io](https://docs.img-src.io)
+Report bugs and request missing endpoints or parameters in this repository's
+[issues](https://github.com/img-src-io/sdk-rust/issues). Full API documentation
+is at <https://docs.img-src.io>.

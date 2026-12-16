@@ -1,10 +1,11 @@
 [package]
 name = "img_src"
-version = "0.3.2"
+version = "0.4.0"
 authors = ["Taehun <taehun@taehun.dev>"]
 description = "Rust SDK for img-src image processing and delivery API"
 license = "MIT"
-edition = "2021"
+edition = "2024"
+rust-version = "1.85"
 repository = "https://github.com/img-src-io/sdk-rust"
 documentation = "https://docs.rs/img_src"
 homepage = "https://docs.img-src.io"
@@ -13,18 +14,14 @@ keywords = ["image", "api", "sdk", "cdn", "cloudflare"]
 categories = ["api-bindings", "web-programming"]
 
 [dependencies]
-serde = { version = "^1.0", features = ["derive"] }
-serde_json = "^1.0"
-serde_repr = "^0.1"
-url = "^2.5"
-tokio = { version = "^1.46.0", features = ["fs"] }
-tokio-util = { version = "^0.7", features = ["codec"] }
-reqwest = { version = "^0.13", default-features = false, features = ["json", "multipart", "stream", "query", "form"] }
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "query", "stream"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [dev-dependencies]
-tempfile = "3"
-tokio = { version = "^1.46.0", features = ["rt-multi-thread", "macros"] }
-serde_json = "^1.0"
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [features]
 default = ["native-tls"]

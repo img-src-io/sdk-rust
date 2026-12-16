@@ -2,10 +2,8 @@
 
 Thank you for your interest in contributing!
 
-## Note on Auto-Generated Code
-
-This SDK is **auto-generated** from our OpenAPI specification using [OpenAPI Generator](https://openapi-generator.tech).
-Direct code changes may be overwritten during regeneration.
+This crate was first generated from the img-src OpenAPI specification and is
+now maintained by hand. Change the source directly; there is no generator step.
 
 ## How to Contribute
 
@@ -19,38 +17,31 @@ Open an issue with:
 - SDK version, Rust version, and OS
 - Relevant code snippets or error messages
 
-### Feature Requests
+### Feature Requests and API Changes
 
-Open an issue describing:
+Open an issue in this repository describing the use case. That includes
+endpoints or parameters the SDK does not cover yet.
 
-- The use case and problem you're trying to solve
-- Your proposed solution (if any)
+### Pull Requests
 
-### Documentation
-
-PRs for README and documentation improvements are welcome.
-
-### API Changes
-
-If you need new endpoints or parameters, please open an issue in the main API repository:
-
-<https://github.com/img-src-io/api>
+Pull requests target `main` and follow `.github/PULL_REQUEST_TEMPLATE.md`.
+A change to a request or response should come with a test in
+`tests/apis_test.rs` that checks the request the SDK sends and parses a
+response shaped like the API's.
 
 ## Development
 
+The crate needs Rust 1.85 or newer.
+
 ```bash
-# Build
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo build
-
-# Run tests
 cargo test
-
-# Format code
-cargo fmt
-
-# Run linter
-cargo clippy
 ```
+
+`cargo test` also compiles the README examples. The live API test in
+`tests/integration_test.rs` is ignored by default; see CLAUDE.md for how to run it.
 
 ## Code of Conduct
 

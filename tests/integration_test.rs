@@ -4,14 +4,14 @@
 //!
 //! Run with:
 //! ```sh
-//! IMGSRC_API_KEY=imgsrc_... cargo test --test integration_test -- --nocapture
+//! IMGSRC_API_KEY=imgsrc_... cargo test --test integration_test -- --ignored --nocapture
 //! ```
 
 use img_src::apis::configuration::Configuration;
-use img_src::apis::{images_api, presets_api, settings_api, usage_api};
+use img_src::apis::{health_api, images_api, presets_api, settings_api, usage_api};
 use img_src::models::{
     CreatePresetRequest, CreateSignedUrlRequest, UpdatePresetRequest, UpdateSettingsRequest,
-    UpdateVisibilityRequest,
+    UpdateVisibilityRequest, Visibility,
 };
 use std::io::Write;
 
@@ -55,7 +55,9 @@ fn make_config() -> Configuration {
 }
 
 fn write_temp_png() -> (tempfile::NamedTempFile, std::path::PathBuf) {
+    // The API strips leading dots from file names, so avoid tempfile's ".tmp" prefix.
     let mut tmp = tempfile::Builder::new()
+        .prefix("sdk-test-")
         .suffix(".png")
         .tempfile()
         .expect("failed to create temp file");
@@ -101,6 +103,13 @@ async fn full_integration() {
         image_id: None,
     };
 
+    // ── 0. health_check ──────────────────────────────────────────────
+    let health = health_api::health_check(&config)
+        .await
+        .expect("health_check failed");
+    assert_eq!(health.status, "ok");
+    println!("[PASS] health_check");
+
     // ── 1. get_settings ──────────────────────────────────────────────
     let settings_resp = settings_api::get_settings(&config)
         .await
@@ -125,15 +134,22 @@ async fn full_integration() {
 
     // ── 3. upload_image ──────────────────────────────────────────────
     let (_tmp_file, tmp_path) = write_temp_png();
-    let target_path = "__sdk_test".to_string();
-    let upload =
-        images_api::upload_image(&config, Some(tmp_path), Some(&target_path), Some("public"))
-            .await
-            .expect("upload_image failed");
+    let file_name = tmp_path.file_name().unwrap().to_str().unwrap().to_owned();
+    let upload = images_api::upload_image(
+        &config,
+        &tmp_path,
+        Some("__sdk_test"),
+        Some(Visibility::Public),
+    )
+    .await
+    .expect("upload_image failed");
     let image_id = upload.id.clone();
     cleanup.image_id = Some(image_id.clone());
     assert!(!image_id.is_empty(), "image ID should not be empty");
-    assert_eq!(upload.visibility, "public");
+    assert_eq!(upload.visibility, Visibility::Public);
+    // target_path is a folder: the API appends the file's own name.
+    assert_eq!(upload.paths, vec![format!("__sdk_test/{file_name}")]);
+    assert_eq!(upload.url, format!("/{username}/__sdk_test/{file_name}"));
     println!("[PASS] upload_image: id={image_id}, size={}", upload.size);
 
     // ── 4. list_images ───────────────────────────────────────────────
@@ -165,13 +181,14 @@ async fn full_integration() {
     // ── 5. search_images ─────────────────────────────────────────────
     let mut search_found = false;
     for attempt in 1..=5 {
-        let search = images_api::search_images(&config, "__sdk_test", Some(10))
+        let stem = file_name.trim_end_matches(".png");
+        let search = images_api::search_images(&config, stem, Some(10))
             .await
             .expect("search_images failed");
         search_found = search.results.iter().any(|r| r.id == image_id);
         if search_found {
             println!(
-                "[PASS] search_images: query='__sdk_test', results={}, found=true (attempt {attempt})",
+                "[PASS] search_images: results={}, found=true (attempt {attempt})",
                 search.total
             );
             break;
@@ -183,7 +200,9 @@ async fn full_integration() {
         tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
     }
     if !search_found {
-        println!("[WARN] search_images: image not found after retries (dev indexing delay), continuing...");
+        println!(
+            "[WARN] search_images: image not found after retries (dev indexing delay), continuing..."
+        );
     }
 
     // ── 6. get_image ─────────────────────────────────────────────────
@@ -191,9 +210,9 @@ async fn full_integration() {
         .await
         .expect("get_image failed");
     assert_eq!(meta.id, image_id);
-    assert_eq!(meta.visibility, "public");
+    assert_eq!(meta.visibility, Visibility::Public);
     println!(
-        "[PASS] get_image: id={}, visibility={}, hash={}",
+        "[PASS] get_image: id={}, visibility={:?}, hash={}",
         meta.id, meta.visibility, meta.metadata.hash
     );
 
@@ -202,22 +221,22 @@ async fn full_integration() {
         let vis_resp = images_api::update_visibility(
             &config,
             &image_id,
-            UpdateVisibilityRequest::new("private".to_string()),
+            UpdateVisibilityRequest::new(Visibility::Private),
         )
         .await
         .expect("update_visibility (to private) failed");
-        assert_eq!(vis_resp.visibility, "private");
+        assert_eq!(vis_resp.visibility, Visibility::Private);
         println!("[PASS] update_visibility: → private");
 
         // ── 8. update_visibility → public ────────────────────────────────
         let vis_resp = images_api::update_visibility(
             &config,
             &image_id,
-            UpdateVisibilityRequest::new("public".to_string()),
+            UpdateVisibilityRequest::new(Visibility::Public),
         )
         .await
         .expect("update_visibility (to public) failed");
-        assert_eq!(vis_resp.visibility, "public");
+        assert_eq!(vis_resp.visibility, Visibility::Public);
         println!("[PASS] update_visibility: → public");
     } else {
         println!("[SKIP] update_visibility: requires Pro plan");
@@ -228,9 +247,9 @@ async fn full_integration() {
         let signed = images_api::create_signed_url(
             &config,
             &image_id,
-            Some(CreateSignedUrlRequest {
+            CreateSignedUrlRequest {
                 expires_in_seconds: Some(300),
-            }),
+            },
         )
         .await
         .expect("create_signed_url failed");
@@ -263,11 +282,11 @@ async fn full_integration() {
         params.insert("fit".to_string(), serde_json::json!("cover"));
         let preset = presets_api::create_preset(
             &config,
-            Some(CreatePresetRequest {
+            CreatePresetRequest {
                 name: "__sdk_test_preset".to_string(),
                 description: Some("SDK integration test preset".to_string()),
                 params,
-            }),
+            },
         )
         .await
         .expect("create_preset failed");
@@ -290,11 +309,10 @@ async fn full_integration() {
         let updated = presets_api::update_preset(
             &config,
             &preset_id,
-            Some(UpdatePresetRequest {
-                name: None,
-                description: Some("Updated SDK test preset".to_string()),
-                params: None,
-            }),
+            UpdatePresetRequest {
+                description: Some(Some("Updated SDK test preset".to_string())),
+                ..UpdatePresetRequest::new()
+            },
         )
         .await
         .expect("update_preset failed");
@@ -330,15 +348,10 @@ async fn full_integration() {
     let new_quality = if original_quality == 85 { 80 } else { 85 };
     let updated_settings = settings_api::update_settings(
         &config,
-        Some(UpdateSettingsRequest {
+        UpdateSettingsRequest {
             default_quality: Some(new_quality),
-            delivery_formats: None,
-            default_fit_mode: None,
-            default_max_width: None,
-            default_max_height: None,
-            theme: None,
-            language: None,
-        }),
+            ..UpdateSettingsRequest::new()
+        },
     )
     .await
     .expect("update_settings failed");
@@ -351,15 +364,10 @@ async fn full_integration() {
     // ── 17. revert settings ──────────────────────────────────────────
     let reverted = settings_api::update_settings(
         &config,
-        Some(UpdateSettingsRequest {
+        UpdateSettingsRequest {
             default_quality: Some(original_quality),
-            delivery_formats: None,
-            default_fit_mode: None,
-            default_max_width: None,
-            default_max_height: None,
-            theme: None,
-            language: None,
-        }),
+            ..UpdateSettingsRequest::new()
+        },
     )
     .await
     .expect("update_settings (revert) failed");
