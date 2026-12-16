@@ -84,7 +84,7 @@ The CD workflow verifies the tag matches `Cargo.toml` version, runs build + test
 cargo test
 ```
 
-- `tests/apis_test.rs` — contract tests. Each operation runs against a one-shot local HTTP server (`serve()`, plain Tokio, no mock crate), which records the method, path, query, headers and body the SDK sends and answers with a response shaped like the API's. Error tests check the status-to-variant mapping, 429 headers and non-JSON bodies. Add a test here for every request or response change.
+- `tests/apis_test.rs` — contract tests. Each operation runs against a one-shot local HTTP server (`serve()`, plain Tokio, no mock crate), which records the method, path, query, headers and body the SDK sends and answers with a response shaped like the API's. `status_variants_test!` checks every documented status of every operation against its error variant; extend its list when an operation gains a status. Other error tests cover 429 headers, the absence of retries (`serve_counting()`), client timeouts and non-JSON bodies. Add a test here for every request or response change.
 - `tests/models_test.rs` — serde round-trips, realistic API responses, null vs omitted fields, enums.
 - README examples compile as doctests (`no_run`).
 
@@ -96,7 +96,7 @@ Full end-to-end test against the live API. Marked `#[ignore]` to avoid CI failur
 IMGSRC_API_KEY=imgsrc_... cargo test --test integration_test -- --ignored --nocapture
 ```
 
-Requires a valid API key; `IMGSRC_SERVER_URL` overrides the base URL. Covers: health, upload, list, search, get, update visibility, delete, settings, usage, presets (Pro), signed URLs (Pro).
+Requires a valid API key; `IMGSRC_SERVER_URL` overrides the base URL. List and search poll until the new upload shows, waiting 250 ms at first and doubling up to 2 s, within a fixed bound; a guard deletes the image and preset and restores `default_quality` if the test panics, and the preset step first deletes `__sdk_test_rust_` presets older than 10 minutes, left by runs that were killed. Covers: health, upload, list, search, get, update visibility, delete, settings, usage, presets (Pro), signed URLs (Pro).
 
 ## Pull Requests
 
