@@ -95,3 +95,7 @@ IMGSRC_API_KEY=imgsrc_... cargo test --test integration_test -- --ignored --noca
 ```
 
 Requires a valid API key. Covers: upload, list, search, get, update visibility, delete, settings, usage, presets (Pro), signed URLs (Pro).
+
+## Pull Requests
+
+Write PR titles and bodies in English. The body follows `.github/PULL_REQUEST_TEMPLATE.md`: Summary, Problem, Changes, Testing, Compatibility, Not covered, Follow-ups, Checklist. Drop sections that do not apply.
