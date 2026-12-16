@@ -6,14 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    permissions:
-      contents: read
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -25,14 +26,27 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --check
-        continue-on-error: true  # Auto-generated code may have formatting differences
 
       - name: Clippy
-        run: cargo clippy -- -W warnings  # Warnings only, not errors
-        continue-on-error: true  # Auto-generated code may have clippy warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Build
         run: cargo build
 
       - name: Test
         run: cargo test
+
+  msrv:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build

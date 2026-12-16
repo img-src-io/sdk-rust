@@ -1,391 +1,918 @@
-use img_src::apis::configuration::{ApiKey, Configuration};
-use img_src::apis::{parse_deep_object, urlencode};
-use serde_json::json;
+//! Contract tests: each operation runs against a one-shot local HTTP server,
+//! which records the request the SDK sends and replies with a response shaped
+//! like the API's.
+
+use std::collections::HashMap;
+use std::error::Error as _;
+
+use img_src::apis::configuration::Configuration;
+use img_src::apis::{
+    Error, ResponseContent, health_api, images_api, presets_api, settings_api, usage_api,
+};
+use img_src::models::*;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+// ============================================================
+// One-shot HTTP server
+// ============================================================
+
+/// The request as the server received it.
+struct Captured {
+    method: String,
+    /// Path and query, e.g. `/api/v1/images?limit=10`.
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Captured {
+    fn header(&self, name: &str) -> &str {
+        self.headers.get(name).map(String::as_str).unwrap_or("")
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("request body is JSON")
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Starts a server that answers one request with `status`, `headers` and
+/// `body`, and returns a configuration pointing at it.
+async fn serve(
+    status: u16,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (Configuration, JoinHandle<Captured>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut response = format!(
+        "HTTP/1.1 {status} Status\r\ncontent-length: {}\r\nconnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+    response.push_str("\r\n");
+    response.push_str(body);
+
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let head_end = loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before the request head ended");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8(buf[..head_end].to_vec()).unwrap();
+        let mut lines = head.split("\r\n");
+        let mut request_line = lines.next().unwrap().split(' ');
+        let method = request_line.next().unwrap().to_owned();
+        let target = request_line.next().unwrap().to_owned();
+        let headers: HashMap<String, String> = lines
+            .filter_map(|line| line.split_once(": "))
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned()))
+            .collect();
+        assert!(
+            !headers.contains_key("transfer-encoding"),
+            "test server only reads content-length bodies"
+        );
+        let length: usize = headers
+            .get("content-length")
+            .map_or(0, |v| v.parse().unwrap());
+        let mut body = buf[head_end + 4..].to_vec();
+        while body.len() < length {
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before the request body ended");
+            body.extend_from_slice(&chunk[..n]);
+        }
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        Captured {
+            method,
+            target,
+            headers,
+            body,
+        }
+    });
+
+    let mut config = Configuration::new();
+    config.base_path = format!("http://{addr}");
+    config.bearer_access_token = Some("imgsrc_test_key".into());
+    (config, handle)
+}
+
+const JSON: &[(&str, &str)] = &[("content-type", "application/json")];
+
+async fn serve_json(status: u16, body: Value) -> (Configuration, JoinHandle<Captured>) {
+    serve(status, JSON, &body.to_string()).await
+}
+
+fn error_body(code: &str, status: u16) -> Value {
+    json!({"error": {"code": code, "message": "message", "status": status}})
+}
+
+fn available_formats(base: &str) -> Value {
+    json!({
+        "webp": format!("{base}.webp"),
+        "avif": format!("{base}.avif"),
+        "jpeg": format!("{base}.jpeg"),
+        "png": format!("{base}.png"),
+        "jxl": format!("{base}.jxl"),
+    })
+}
+
+fn upload_body(path: &str, visibility: &str) -> Value {
+    let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    json!({
+        "id": "a1b2c3d4e5f6a7b8",
+        "hash": "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0a1b2",
+        "url": format!("/john/{path}"),
+        "paths": [path],
+        "is_new": true,
+        "size": 2048,
+        "format": "png",
+        "available_formats": available_formats(&format!("https://img-src.io/i/john/{stem}")),
+        "uploaded_at": "2026-12-16T00:00:00.000Z",
+        "visibility": visibility,
+        "_links": {
+            "self": "/api/v1/images/a1b2c3d4e5f6a7b8",
+            "delete": "/api/v1/images/a1b2c3d4e5f6a7b8"
+        }
+    })
+}
+
+fn preset_body(description: Value) -> Value {
+    json!({
+        "id": "0b6f1c2e-1111-4222-8333-944455556666",
+        "name": "thumbnail",
+        "description": description,
+        "params": {"w": 200, "h": 200, "fit": "cover"},
+        "created_at": 1765843200,
+        "updated_at": 1765843200,
+        "usage_count": 0
+    })
+}
+
+fn user_settings_body() -> Value {
+    json!({
+        "id": "user_abc123",
+        "username": "john",
+        "email": "john@example.com",
+        "plan": "pro",
+        "delivery_formats": ["webp", "avif", "jxl", "jpeg"],
+        "default_quality": 80,
+        "default_fit_mode": "contain",
+        "theme": "light",
+        "language": "en",
+        "created_at": 1704067200,
+        "updated_at": 1704067200,
+        "total_uploads": 150,
+        "storage_used_bytes": 104857600
+    })
+}
+
+fn temp_png(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\nfake image bytes").unwrap();
+    (dir, path)
+}
 
 // ============================================================
 // Configuration
 // ============================================================
 
 #[test]
-fn configuration_default_base_path() {
+fn configuration_defaults() {
     let config = Configuration::default();
     assert_eq!(config.base_path, "https://api.img-src.io");
-}
-
-#[test]
-fn configuration_default_user_agent() {
-    let config = Configuration::default();
     assert_eq!(
-        config.user_agent,
-        Some("OpenAPI-Generator/1.0.0/rust".to_string())
+        config.user_agent.as_deref(),
+        Some(concat!("img-src-rust/", env!("CARGO_PKG_VERSION")))
     );
-}
-
-#[test]
-fn configuration_default_auth_fields_are_none() {
-    let config = Configuration::default();
-    assert!(config.basic_auth.is_none());
-    assert!(config.oauth_access_token.is_none());
     assert!(config.bearer_access_token.is_none());
-    assert!(config.api_key.is_none());
 }
 
 #[test]
-fn configuration_new_equals_default() {
-    let a = Configuration::new();
-    let b = Configuration::default();
-    assert_eq!(a.base_path, b.base_path);
-    assert_eq!(a.user_agent, b.user_agent);
-    assert_eq!(a.bearer_access_token, b.bearer_access_token);
-}
-
-#[test]
-fn configuration_set_bearer_token() {
+fn configuration_debug_redacts_api_key() {
     let mut config = Configuration::new();
-    config.bearer_access_token = Some("imgsrc_test_key_123".into());
+    config.bearer_access_token = Some("imgsrc_secret_key".into());
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("imgsrc_secret_key"), "{debug}");
+    assert!(debug.contains("<redacted>"));
+}
+
+#[tokio::test]
+async fn requests_carry_bearer_token_and_user_agent() {
+    let (config, server) = serve_json(200, json!({"settings": user_settings_body()})).await;
+    settings_api::get_settings(&config).await.unwrap();
+    let req = server.await.unwrap();
+    assert_eq!(req.header("authorization"), "Bearer imgsrc_test_key");
+    assert_eq!(req.header("user-agent"), config.user_agent.unwrap());
+}
+
+#[tokio::test]
+async fn base_path_with_trailing_slash() {
+    let (mut config, server) = serve_json(200, json!({"settings": user_settings_body()})).await;
+    config.base_path.push('/');
+    settings_api::get_settings(&config).await.unwrap();
+    assert_eq!(server.await.unwrap().target, "/api/v1/settings");
+}
+
+// ============================================================
+// Images
+// ============================================================
+
+#[tokio::test]
+async fn upload_image_sends_file_part_folder_and_visibility() {
+    let (_dir, file) = temp_png("cat.png");
+    let (config, server) = serve_json(201, upload_body("blog/2024/cat.png", "private")).await;
+
+    let resp =
+        images_api::upload_image(&config, &file, Some("blog/2024"), Some(Visibility::Private))
+            .await
+            .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.target, "/api/v1/images");
+    assert!(
+        req.header("content-type")
+            .starts_with("multipart/form-data; boundary=")
+    );
+    let body = req.text();
+    // The API takes the file name from the file part and target_path as a folder.
+    assert!(
+        body.contains(r#"name="file"; filename="cat.png""#),
+        "{body}"
+    );
+    assert!(body.contains("Content-Type: image/png"), "{body}");
+    assert!(body.contains("fake image bytes"));
+    assert!(
+        body.contains("name=\"target_path\"\r\n\r\nblog/2024\r\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("name=\"visibility\"\r\n\r\nprivate\r\n"),
+        "{body}"
+    );
+
+    assert_eq!(resp.paths, vec!["blog/2024/cat.png"]);
+    assert_eq!(resp.visibility, Visibility::Private);
+    assert_eq!(resp.is_new, Some(true));
+}
+
+#[tokio::test]
+async fn upload_image_omits_unset_fields() {
+    let (_dir, file) = temp_png("cat.png");
+    let (config, server) = serve_json(201, upload_body("cat.png", "public")).await;
+
+    images_api::upload_image(&config, &file, None, None)
+        .await
+        .unwrap();
+
+    let body = server.await.unwrap().text();
+    assert!(body.contains(r#"name="file"; filename="cat.png""#));
+    assert!(!body.contains("target_path"));
+    assert!(!body.contains("visibility"));
+}
+
+#[tokio::test]
+async fn upload_image_missing_file_is_io_error() {
+    let config = Configuration::new();
+    let err = images_api::upload_image(
+        &config,
+        std::path::Path::new("/nonexistent/cat.png"),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn upload_image_duplicate_returns_existing_image() {
+    let (_dir, file) = temp_png("cat.png");
+    let mut body = error_body("DUPLICATE_IMAGE", 409);
+    body["existing_image"] = upload_body("blog/cat.png", "public");
+    body["existing_image"]["is_new"] = json!(false);
+    let (config, _server) = serve_json(409, body).await;
+
+    let err = images_api::upload_image(&config, &file, None, None)
+        .await
+        .unwrap_err();
+
+    let Error::ResponseError(content) = err else {
+        panic!("expected a response error, got {err:?}");
+    };
+    let Some(images_api::UploadImageError::Status409(dup)) = content.entity else {
+        panic!("expected Status409, got {:?}", content.entity);
+    };
+    assert_eq!(dup.error.code, "DUPLICATE_IMAGE");
+    assert_eq!(dup.existing_image.unwrap().paths, vec!["blog/cat.png"]);
+}
+
+#[tokio::test]
+async fn list_images_filters_by_path_query() {
+    let body = json!({
+        "images": [{
+            "id": "a1b2c3d4e5f6a7b8",
+            "original_filename": "cat.png",
+            "sanitized_filename": "cat.png",
+            "size": 2048,
+            "uploaded_at": "2026-12-16T00:00:00.000Z",
+            "url": "/api/v1/images/a1b2c3d4e5f6a7b8",
+            "cdn_url": "https://img-src.io/i/john/blog/2024/cat.png",
+            "paths": ["blog/2024/cat.png"],
+            "visibility": "private",
+            "active_signed_url": {
+                "signed_url": "https://img-src.io/i/john/blog/2024/cat.png?sig=abc",
+                "expires_at": 1765846800
+            }
+        }],
+        "folders": [{"name": "drafts", "image_count": 3}],
+        "total": 1,
+        "limit": 10,
+        "offset": 0,
+        "has_more": false,
+        "path_filter": "blog/2024"
+    });
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = images_api::list_images(&config, Some(10), None, Some("blog/2024"))
+        .await
+        .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, "/api/v1/images?limit=10&path=blog%2F2024");
+    assert_eq!(resp.images[0].visibility, Visibility::Private);
+    assert!(resp.images[0].active_signed_url.is_some());
+    assert_eq!(resp.folders[0].name, "drafts");
+    assert_eq!(resp.path_filter.as_deref(), Some("blog/2024"));
+}
+
+#[tokio::test]
+async fn list_images_without_params_sends_no_query() {
+    let body = json!({
+        "images": [], "folders": [], "total": 0, "limit": 50, "offset": 0, "has_more": false
+    });
+    let (config, server) = serve_json(200, body).await;
+    images_api::list_images(&config, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap().target, "/api/v1/images");
+}
+
+#[tokio::test]
+async fn search_images_sends_q_and_limit() {
+    let body = json!({
+        "results": [{
+            "id": "a1b2c3d4e5f6a7b8",
+            "original_filename": "cat photo.png",
+            "paths": ["cat-photo.png"],
+            "size": 2048,
+            "uploaded_at": "2026-12-16T00:00:00.000Z",
+            "url": "/api/v1/images/a1b2c3d4e5f6a7b8",
+            "visibility": "public"
+        }],
+        "total": 1,
+        "query": "cat photo"
+    });
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = images_api::search_images(&config, "cat photo", Some(5))
+        .await
+        .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, "/api/v1/images/search?q=cat+photo&limit=5");
+    assert_eq!(resp.results[0].visibility, Visibility::Public);
+    assert!(resp.results[0].cdn_url.is_none());
+}
+
+#[tokio::test]
+async fn get_image_parses_metadata_response() {
+    let body = json!({
+        "id": "a1b2c3d4e5f6a7b8",
+        "metadata": {
+            "hash": "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+            "original_filename": "vacation-photo.jpg",
+            "size": 2048576,
+            "uploaded_at": "2025-01-21T12:00:00Z",
+            "mime_type": "image/jpeg",
+            "width": 1920,
+            "height": 1080,
+            "dominant_color": "3b82f6"
+        },
+        "urls": {
+            "original": "https://img-src.io/i/john/vacation-photo.jpg",
+            "webp": "https://img-src.io/i/john/vacation-photo.webp",
+            "avif": "https://img-src.io/i/john/vacation-photo.avif",
+            "jpeg": "https://img-src.io/i/john/vacation-photo.jpeg",
+            "png": "https://img-src.io/i/john/vacation-photo.png",
+            "jxl": "https://img-src.io/i/john/vacation-photo.jxl"
+        },
+        "visibility": "public",
+        "_links": {
+            "self": "/api/v1/images/a1b2c3d4e5f6a7b8",
+            "delete": "/api/v1/images/a1b2c3d4e5f6a7b8"
+        }
+    });
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = images_api::get_image(&config, "a1b2c3d4e5f6a7b8")
+        .await
+        .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, "/api/v1/images/a1b2c3d4e5f6a7b8");
+    assert_eq!(resp.metadata.width, Some(1920));
     assert_eq!(
-        config.bearer_access_token,
-        Some("imgsrc_test_key_123".into())
+        resp.urls.jxl,
+        "https://img-src.io/i/john/vacation-photo.jxl"
+    );
+    assert_eq!(resp._links.param_self, "/api/v1/images/a1b2c3d4e5f6a7b8");
+}
+
+#[tokio::test]
+async fn delete_image_sends_delete() {
+    let body = json!({
+        "success": true,
+        "message": "Image deleted successfully",
+        "deleted_paths": ["blog/2024/cat.png"],
+        "deleted_at": "2026-12-16T00:00:00.000Z"
+    });
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = images_api::delete_image(&config, "a1b2c3d4e5f6a7b8")
+        .await
+        .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "DELETE");
+    assert_eq!(req.target, "/api/v1/images/a1b2c3d4e5f6a7b8");
+    assert_eq!(resp.deleted_paths.unwrap(), vec!["blog/2024/cat.png"]);
+}
+
+#[tokio::test]
+async fn delete_image_path_keeps_slashes_and_percent_encodes_segments() {
+    let body = json!({
+        "success": true,
+        "message": "Path deleted",
+        "remaining_paths": [],
+        "image_deleted": true,
+        "deleted_at": "2026-12-16T00:00:00.000Z"
+    });
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = images_api::delete_image_path(&config, "john", "blog/2024/my cat+1.png")
+        .await
+        .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "DELETE");
+    // A space must be %20, not the form encoding "+", which the API would
+    // decode as a literal plus.
+    assert_eq!(
+        req.target,
+        "/api/v1/images/path/john/blog/2024/my%20cat%2B1.png"
+    );
+    assert!(resp.image_deleted);
+}
+
+#[tokio::test]
+async fn dot_segments_are_refused_before_sending() {
+    // The URL parser would resolve `..` and turn this into DELETE /api/v1/images/{id}.
+    let config = Configuration::new();
+    let err = images_api::delete_image_path(&config, "john", "../../a1b2c3d4e5f6a7b8")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidPathSegment(s) if s == ".."),
+        "{err:?}"
+    );
+
+    for id in ["", ".", ".."] {
+        let err = presets_api::delete_preset(&config, id).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidPathSegment(_)),
+            "{id:?}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_signed_url_default_sends_empty_object() {
+    let body = json!({
+        "signed_url": "https://img-src.io/i/john/cat.png?sig=abc",
+        "expires_at": 1765846800,
+        "expires_in_seconds": 3600
+    });
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = images_api::create_signed_url(
+        &config,
+        "a1b2c3d4e5f6a7b8",
+        CreateSignedUrlRequest::default(),
+    )
+    .await
+    .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.target, "/api/v1/images/a1b2c3d4e5f6a7b8/signed-url");
+    assert_eq!(req.header("content-type"), "application/json");
+    // `{}` lets the API apply its default; `null` would fail validation.
+    assert_eq!(req.json(), json!({}));
+    assert_eq!(resp.expires_in_seconds, 3600);
+}
+
+#[tokio::test]
+async fn create_signed_url_with_expiry() {
+    let body = json!({
+        "signed_url": "https://img-src.io/i/john/cat.png?sig=abc",
+        "expires_at": 1765843800,
+        "expires_in_seconds": 600
+    });
+    let (config, server) = serve_json(200, body).await;
+
+    let request = CreateSignedUrlRequest {
+        expires_in_seconds: Some(600),
+    };
+    images_api::create_signed_url(&config, "a1b2c3d4e5f6a7b8", request)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        server.await.unwrap().json(),
+        json!({"expires_in_seconds": 600})
     );
 }
 
-#[test]
-fn configuration_set_custom_base_path() {
-    let mut config = Configuration::new();
-    config.base_path = "http://localhost:8787".into();
-    assert_eq!(config.base_path, "http://localhost:8787");
-}
-
-#[test]
-fn configuration_set_api_key() {
-    let mut config = Configuration::new();
-    config.api_key = Some(ApiKey {
-        prefix: Some("Bearer".into()),
-        key: "imgsrc_abc123".into(),
+#[tokio::test]
+async fn update_visibility_sends_patch() {
+    let body = json!({
+        "id": "a1b2c3d4e5f6a7b8",
+        "visibility": "private",
+        "message": "Visibility updated"
     });
-    let api_key = config.api_key.unwrap();
-    assert_eq!(api_key.prefix, Some("Bearer".into()));
-    assert_eq!(api_key.key, "imgsrc_abc123");
-}
+    let (config, server) = serve_json(200, body).await;
 
-#[test]
-fn configuration_set_basic_auth() {
-    let mut config = Configuration::new();
-    config.basic_auth = Some(("user".into(), Some("pass".into())));
-    let (user, pass) = config.basic_auth.unwrap();
-    assert_eq!(user, "user");
-    assert_eq!(pass, Some("pass".into()));
-}
+    let resp = images_api::update_visibility(
+        &config,
+        "a1b2c3d4e5f6a7b8",
+        UpdateVisibilityRequest::new(Visibility::Private),
+    )
+    .await
+    .unwrap();
 
-#[test]
-fn configuration_clone() {
-    let mut config = Configuration::new();
-    config.bearer_access_token = Some("token".into());
-    let cloned = config.clone();
-    assert_eq!(cloned.bearer_access_token, Some("token".into()));
-    assert_eq!(cloned.base_path, config.base_path);
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "PATCH");
+    assert_eq!(req.target, "/api/v1/images/a1b2c3d4e5f6a7b8/visibility");
+    assert_eq!(req.json(), json!({"visibility": "private"}));
+    assert_eq!(resp.visibility, Visibility::Private);
 }
 
 // ============================================================
-// urlencode
+// Presets
 // ============================================================
 
-#[test]
-fn urlencode_plain_string() {
-    assert_eq!(urlencode("hello"), "hello");
+#[tokio::test]
+async fn list_presets_parses_null_description() {
+    let body = json!({"presets": [preset_body(Value::Null)], "total": 1});
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = presets_api::list_presets(&config).await.unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, "/api/v1/settings/presets");
+    assert!(resp.presets[0].description.is_none());
 }
 
-#[test]
-fn urlencode_spaces() {
-    assert_eq!(urlencode("hello world"), "hello+world");
+#[tokio::test]
+async fn create_preset_sends_body() {
+    let (config, server) = serve_json(201, preset_body(json!("Square thumbnail"))).await;
+
+    let mut params = HashMap::new();
+    params.insert("w".to_owned(), json!(200));
+    let mut request = CreatePresetRequest::new("thumbnail".into(), params);
+    request.description = Some("Square thumbnail".into());
+    let resp = presets_api::create_preset(&config, request).await.unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.target, "/api/v1/settings/presets");
+    assert_eq!(
+        req.json(),
+        json!({"name": "thumbnail", "description": "Square thumbnail", "params": {"w": 200}})
+    );
+    assert_eq!(resp.params["fit"], "cover");
 }
 
-#[test]
-fn urlencode_special_characters() {
-    let encoded = urlencode("path/to/file name.png");
-    assert_eq!(encoded, "path%2Fto%2Ffile+name.png");
+#[tokio::test]
+async fn get_preset_by_id() {
+    let (config, server) = serve_json(200, preset_body(Value::Null)).await;
+    let id = "0b6f1c2e-1111-4222-8333-944455556666";
+
+    let resp = presets_api::get_preset(&config, id).await.unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, format!("/api/v1/settings/presets/{id}"));
+    assert_eq!(resp.id, id);
 }
 
-#[test]
-fn urlencode_unicode() {
-    let encoded = urlencode("이미지");
-    assert!(!encoded.is_empty());
-    assert!(!encoded.contains('이'));
+#[tokio::test]
+async fn update_preset_can_clear_description() {
+    let (config, server) = serve_json(200, preset_body(Value::Null)).await;
+
+    let request = UpdatePresetRequest {
+        description: Some(None),
+        ..UpdatePresetRequest::new()
+    };
+    presets_api::update_preset(&config, "0b6f1c2e-1111-4222-8333-944455556666", request)
+        .await
+        .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "PUT");
+    assert_eq!(
+        req.target,
+        "/api/v1/settings/presets/0b6f1c2e-1111-4222-8333-944455556666"
+    );
+    assert_eq!(req.json(), json!({"description": null}));
 }
 
-#[test]
-fn urlencode_already_safe() {
-    assert_eq!(urlencode("abc123"), "abc123");
-}
+#[tokio::test]
+async fn delete_preset_by_name_percent_encodes() {
+    let body = json!({"success": true, "message": "Preset deleted"});
+    let (config, server) = serve_json(200, body).await;
 
-#[test]
-fn urlencode_empty_string() {
-    assert_eq!(urlencode(""), "");
+    presets_api::delete_preset(&config, "my preset")
+        .await
+        .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "DELETE");
+    assert_eq!(req.target, "/api/v1/settings/presets/my%20preset");
 }
 
 // ============================================================
-// parse_deep_object
+// Settings, usage, health
 // ============================================================
 
-#[test]
-fn parse_deep_object_flat() {
-    let val = json!({ "width": "800", "height": "600" });
-    let params = parse_deep_object("filter", &val);
-    assert!(params.contains(&("filter[width]".to_string(), "800".to_string())));
-    assert!(params.contains(&("filter[height]".to_string(), "600".to_string())));
+#[tokio::test]
+async fn get_settings_parses_settings() {
+    let (config, server) = serve_json(200, json!({"settings": user_settings_body()})).await;
+
+    let resp = settings_api::get_settings(&config).await.unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, "/api/v1/settings");
+    assert_eq!(resp.settings.username, "john");
+    assert!(resp.settings.default_max_width.is_none());
 }
 
-#[test]
-fn parse_deep_object_nested() {
-    let val = json!({
-        "transform": {
-            "width": "400"
+#[tokio::test]
+async fn update_settings_sends_only_set_fields() {
+    let body =
+        json!({"settings": user_settings_body(), "message": "Settings updated successfully"});
+    let (config, server) = serve_json(200, body).await;
+
+    let request = UpdateSettingsRequest {
+        default_quality: Some(85),
+        default_max_width: Some(None),
+        ..UpdateSettingsRequest::new()
+    };
+    let resp = settings_api::update_settings(&config, request)
+        .await
+        .unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "PUT");
+    assert_eq!(req.target, "/api/v1/settings");
+    assert_eq!(
+        req.json(),
+        json!({"default_quality": 85, "default_max_width": null})
+    );
+    assert_eq!(resp.message, "Settings updated successfully");
+}
+
+#[tokio::test]
+async fn get_usage_parses_plan_status_and_nullable_limits() {
+    let body = json!({
+        "plan": "pro",
+        "plan_name": "Pro",
+        "plan_status": "cancelled",
+        "subscription_ends_at": 1767225600,
+        "plan_limits": {
+            "max_uploads_per_month": null,
+            "max_storage_bytes": 107374182400_i64,
+            "max_bandwidth_per_month": null,
+            "max_api_requests_per_month": null,
+            "max_transformations_per_month": 100000
+        },
+        "total_images": 150,
+        "storage_used_bytes": 104857600,
+        "storage_used_mb": 100.0,
+        "storage_used_gb": 0.09765625,
+        "current_period": {
+            "period": "2026-12",
+            "period_start": 1764547200,
+            "period_end": 1767225600,
+            "uploads": 42,
+            "bandwidth_bytes": 0,
+            "api_requests": 5000,
+            "transformations": 500
+        },
+        "credits": {"storage_bytes": 0, "api_requests": 0, "transformations": 0}
+    });
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = usage_api::get_usage(&config).await.unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, "/api/v1/usage");
+    assert_eq!(resp.plan_status, PlanStatus::Cancelled);
+    assert_eq!(resp.subscription_ends_at, Some(1767225600));
+    assert!(resp.plan_limits.max_uploads_per_month.is_none());
+    assert_eq!(resp.plan_limits.max_transformations_per_month, Some(100000));
+}
+
+#[tokio::test]
+async fn health_check() {
+    let body = json!({"status": "ok", "timestamp": "2026-12-16T00:00:00.000Z"});
+    let (config, server) = serve_json(200, body).await;
+
+    let resp = health_api::health_check(&config).await.unwrap();
+
+    let req = server.await.unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, "/health");
+    assert_eq!(resp.status, "ok");
+}
+
+// ============================================================
+// Errors
+// ============================================================
+
+#[tokio::test]
+async fn error_variant_follows_status_code() {
+    // Every error body has the same shape, so the variant must come from the
+    // status: a 404 is Status404, never the first variant that parses.
+    let (config, _server) = serve_json(404, error_body("NOT_FOUND", 404)).await;
+
+    let err = images_api::get_image(&config, "a1b2c3d4e5f6a7b8")
+        .await
+        .unwrap_err();
+
+    let Error::ResponseError(content) = err else {
+        panic!("expected a response error, got {err:?}");
+    };
+    assert_eq!(content.status, 404);
+    match content.entity {
+        Some(images_api::GetImageError::Status404(body)) => {
+            assert_eq!(body.error.code, "NOT_FOUND")
+        }
+        other => panic!("expected Status404, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_error_exposes_retry_after_and_headers() {
+    let body = json!({
+        "error": {
+            "code": "RATE_LIMIT_EXCEEDED",
+            "message": "Too many requests. Please try again later.",
+            "status": 429,
+            "retry_after": 1765843260
         }
     });
-    let params = parse_deep_object("opts", &val);
-    assert!(params.contains(&("opts[transform][width]".to_string(), "400".to_string())));
+    let headers = [
+        ("content-type", "application/json"),
+        ("x-ratelimit-limit", "100"),
+        ("x-ratelimit-remaining", "0"),
+        ("x-ratelimit-reset", "1765843260"),
+        ("retry-after", "42"),
+    ];
+    let (config, _server) = serve(429, &headers, &body.to_string()).await;
+
+    let err = images_api::list_images(&config, None, None, None)
+        .await
+        .unwrap_err();
+
+    let Error::ResponseError(content) = err else {
+        panic!("expected a response error, got {err:?}");
+    };
+    assert_eq!(content.headers["retry-after"], "42");
+    assert_eq!(content.headers["x-ratelimit-reset"], "1765843260");
+    match content.entity {
+        Some(images_api::ListImagesError::Status429(body)) => {
+            assert_eq!(body.error.retry_after, Some(1765843260))
+        }
+        other => panic!("expected Status429, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn undocumented_status_is_unknown_value() {
+    let (config, _server) = serve_json(418, json!({"teapot": true})).await;
+
+    let err = usage_api::get_usage(&config).await.unwrap_err();
+
+    let Error::ResponseError(content) = err else {
+        panic!("expected a response error, got {err:?}");
+    };
+    match content.entity {
+        Some(usage_api::GetUsageError::UnknownValue(value)) => {
+            assert_eq!(value, json!({"teapot": true}))
+        }
+        other => panic!("expected UnknownValue, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn documented_status_with_other_body_is_unknown_value() {
+    let (config, _server) = serve_json(400, json!({"success": false})).await;
+
+    let err = images_api::search_images(&config, "cat", None)
+        .await
+        .unwrap_err();
+
+    let Error::ResponseError(content) = err else {
+        panic!("expected a response error, got {err:?}");
+    };
+    assert!(matches!(
+        content.entity,
+        Some(images_api::SearchImagesError::UnknownValue(_))
+    ));
+}
+
+#[tokio::test]
+async fn non_json_error_body_keeps_content() {
+    let headers = [("content-type", "text/html")];
+    let (config, _server) = serve(502, &headers, "<html>Bad gateway</html>").await;
+
+    let err = settings_api::get_settings(&config).await.unwrap_err();
+
+    let Error::ResponseError(content) = err else {
+        panic!("expected a response error, got {err:?}");
+    };
+    assert_eq!(content.status, 502);
+    assert_eq!(content.content, "<html>Bad gateway</html>");
+    assert!(content.entity.is_none());
+}
+
+#[tokio::test]
+async fn non_json_success_body_is_serde_error() {
+    let headers = [("content-type", "text/plain")];
+    let (config, _server) = serve(200, &headers, "ok").await;
+
+    let err = usage_api::get_usage(&config).await.unwrap_err();
+
+    match err {
+        Error::Serde(e) => assert!(e.to_string().contains("text/plain"), "{e}"),
+        other => panic!("expected a serde error, got {other:?}"),
+    }
 }
 
 #[test]
-fn parse_deep_object_numeric_values() {
-    let val = json!({ "quality": 85 });
-    let params = parse_deep_object("p", &val);
-    assert!(params.contains(&("p[quality]".to_string(), "85".to_string())));
-}
-
-#[test]
-fn parse_deep_object_array_of_objects() {
-    let val = json!({ "items": [{ "name": "a" }, { "name": "b" }] });
-    let params = parse_deep_object("p", &val);
-    assert!(params.contains(&("p[items][0][name]".to_string(), "a".to_string())));
-    assert!(params.contains(&("p[items][1][name]".to_string(), "b".to_string())));
-}
-
-#[test]
-fn parse_deep_object_boolean() {
-    let val = json!({ "enabled": true });
-    let params = parse_deep_object("p", &val);
-    assert!(params.contains(&("p[enabled]".to_string(), "true".to_string())));
-}
-
-// ============================================================
-// Error types
-// ============================================================
-
-#[test]
-fn error_display_serde_via_from() {
-    let serde_err = serde_json::from_str::<String>("not json").unwrap_err();
-    let api_err: img_src::apis::Error<()> = img_src::apis::Error::from(serde_err);
-    let display = format!("{}", api_err);
-    assert!(display.contains("serde"));
-}
-
-#[test]
-fn error_display_serde() {
-    let serde_err = serde_json::from_str::<String>("invalid").unwrap_err();
-    let err: img_src::apis::Error<()> = img_src::apis::Error::Serde(serde_err);
-    let display = format!("{}", err);
-    assert!(display.starts_with("error in serde:"));
-}
-
-#[test]
-fn error_display_io() {
-    let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
-    let err: img_src::apis::Error<()> = img_src::apis::Error::Io(io_err);
-    let display = format!("{}", err);
-    assert!(display.starts_with("error in IO:"));
-    assert!(display.contains("file not found"));
-}
-
-#[test]
-fn error_display_response() {
-    let err: img_src::apis::Error<String> =
-        img_src::apis::Error::ResponseError(img_src::apis::ResponseContent {
-            status: reqwest::StatusCode::NOT_FOUND,
-            content: "not found".into(),
-            entity: Some("entity".into()),
-        });
-    let display = format!("{}", err);
-    assert!(display.contains("404"));
-}
-
-#[test]
-fn error_from_serde() {
+fn error_display_and_source() {
     let serde_err = serde_json::from_str::<String>("bad").unwrap_err();
-    let err: img_src::apis::Error<()> = img_src::apis::Error::from(serde_err);
-    match err {
-        img_src::apis::Error::Serde(_) => {}
-        _ => panic!("expected Serde variant"),
-    }
-}
+    let err: Error<()> = Error::from(serde_err);
+    assert!(err.to_string().starts_with("error in serde:"));
+    assert!(err.source().is_some());
 
-#[test]
-fn error_from_io() {
-    let io_err = std::io::Error::new(std::io::ErrorKind::Other, "test");
-    let err: img_src::apis::Error<()> = img_src::apis::Error::from(io_err);
-    match err {
-        img_src::apis::Error::Io(_) => {}
-        _ => panic!("expected Io variant"),
-    }
-}
+    let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
+    let err: Error<()> = Error::from(io_err);
+    assert_eq!(err.to_string(), "error in IO: file not found");
 
-#[test]
-fn response_content_fields() {
-    let rc = img_src::apis::ResponseContent::<String> {
-        status: reqwest::StatusCode::OK,
-        content: "{\"ok\":true}".into(),
-        entity: None,
-    };
-    assert_eq!(rc.status, reqwest::StatusCode::OK);
-    assert!(rc.entity.is_none());
-}
-
-// ============================================================
-// Error enum deserialization (typed API errors)
-// ============================================================
-
-#[test]
-fn images_api_error_enums_deserialize() {
-    use img_src::apis::images_api::*;
-
-    let error_json = json!({
-        "error": {
-            "code": "UNAUTHORIZED",
-            "message": "Invalid token",
-            "status": 401
-        }
-    });
-
-    // All error enums should be able to deserialize ErrorResponse
-    let _: CreateSignedUrlError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: DeleteImageError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: DeleteImagePathError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: GetImageError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: ListImagesError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: SearchImagesError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: UploadImageError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: UpdateVisibilityError = serde_json::from_value(error_json).unwrap();
-}
-
-#[test]
-fn presets_api_error_enums_deserialize() {
-    use img_src::apis::presets_api::*;
-
-    let error_json = json!({
-        "error": {
-            "code": "NOT_FOUND",
-            "message": "Preset not found",
-            "status": 404
-        }
-    });
-
-    let _: CreatePresetError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: DeletePresetError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: GetPresetError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: ListPresetsError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: UpdatePresetError = serde_json::from_value(error_json).unwrap();
-}
-
-#[test]
-fn settings_api_error_enums_deserialize() {
-    use img_src::apis::settings_api::*;
-
-    let error_json = json!({
-        "error": {
-            "code": "UNAUTHORIZED",
-            "message": "Unauthorized",
-            "status": 401
-        }
-    });
-
-    let _: GetSettingsError = serde_json::from_value(error_json.clone()).unwrap();
-    let _: UpdateSettingsError = serde_json::from_value(error_json).unwrap();
-}
-
-#[test]
-fn usage_api_error_enums_deserialize() {
-    use img_src::apis::usage_api::*;
-
-    let error_json = json!({
-        "error": {
-            "code": "INTERNAL_ERROR",
-            "message": "Something went wrong",
-            "status": 500
-        }
-    });
-
-    let _: GetUsageError = serde_json::from_value(error_json).unwrap();
-}
-
-// ============================================================
-// ResponseContent and Error type tests
-// ============================================================
-
-#[test]
-fn error_response_content_with_json_body() {
-    let rc = img_src::apis::ResponseContent::<String> {
-        status: reqwest::StatusCode::BAD_REQUEST,
-        content: r#"{"error":{"code":"VALIDATION_ERROR","message":"Invalid params","status":400}}"#
-            .into(),
-        entity: Some("parsed entity".into()),
-    };
-    assert_eq!(rc.status, reqwest::StatusCode::BAD_REQUEST);
-    assert!(rc.content.contains("VALIDATION_ERROR"));
-    assert_eq!(rc.entity, Some("parsed entity".into()));
-}
-
-#[test]
-fn error_response_content_with_text_body() {
-    let rc = img_src::apis::ResponseContent::<String> {
-        status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-        content: "Internal Server Error".into(),
-        entity: None,
-    };
-    assert_eq!(rc.status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(rc.content, "Internal Server Error");
-    assert!(rc.entity.is_none());
-}
-
-#[test]
-fn error_display_response_with_typed_entity() {
-    let rc = img_src::apis::ResponseContent {
-        status: reqwest::StatusCode::FORBIDDEN,
-        content: "forbidden".into(),
-        entity: Some(
-            json!({"error": {"code": "FORBIDDEN", "message": "Access denied", "status": 403}}),
-        ),
-    };
-    let err: img_src::apis::Error<serde_json::Value> = img_src::apis::Error::ResponseError(rc);
-    let display = format!("{}", err);
-    assert!(
-        display.contains("403"),
-        "display should contain status code"
-    );
-    assert!(
-        display.contains("response"),
-        "display should contain 'response'"
-    );
-}
-
-#[test]
-fn error_source_response_error_is_none() {
-    use std::error::Error as StdError;
-    let rc = img_src::apis::ResponseContent::<String> {
+    let err: Error<()> = Error::ResponseError(ResponseContent {
         status: reqwest::StatusCode::NOT_FOUND,
-        content: "not found".into(),
+        headers: Default::default(),
+        content: String::new(),
         entity: None,
-    };
-    let err: img_src::apis::Error<String> = img_src::apis::Error::ResponseError(rc);
-    assert!(
-        err.source().is_none(),
-        "ResponseError should have no source"
+    });
+    assert_eq!(
+        err.to_string(),
+        "error in response: status code 404 Not Found"
     );
-}
-
-#[test]
-fn error_source_serde_is_some() {
-    use std::error::Error as StdError;
-    let serde_err = serde_json::from_str::<String>("{{bad}}").unwrap_err();
-    let err: img_src::apis::Error<String> = img_src::apis::Error::Serde(serde_err);
-    assert!(err.source().is_some(), "Serde error should have a source");
+    assert!(err.source().is_none());
 }

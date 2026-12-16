@@ -16,6 +16,8 @@ pub mod delete_preset_response;
 pub use self::delete_preset_response::DeletePresetResponse;
 pub mod delete_response;
 pub use self::delete_response::DeleteResponse;
+pub mod duplicate_image_response;
+pub use self::duplicate_image_response::DuplicateImageResponse;
 pub mod error_detail;
 pub use self::error_detail::ErrorDetail;
 pub mod error_response;
@@ -24,6 +26,8 @@ pub mod folder_item;
 pub use self::folder_item::FolderItem;
 pub mod hateoas_links;
 pub use self::hateoas_links::HateoasLinks;
+pub mod health_response;
+pub use self::health_response::HealthResponse;
 pub mod image_dimensions;
 pub use self::image_dimensions::ImageDimensions;
 pub mod image_list_item;
@@ -63,6 +67,18 @@ pub use self::update_visibility_response::UpdateVisibilityResponse;
 pub mod upload_response;
 pub use self::upload_response::UploadResponse;
 pub mod usage_response;
-pub use self::usage_response::UsageResponse;
+pub use self::usage_response::{PlanStatus, UsageResponse};
 pub mod user_settings;
 pub use self::user_settings::UserSettings;
+pub mod visibility;
+pub use self::visibility::Visibility;
+
+/// Deserializes a present field, `null` included, as `Some`, so that
+/// `Option<Option<T>>` tells a missing field (`None`) from `null` (`Some(None)`).
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}

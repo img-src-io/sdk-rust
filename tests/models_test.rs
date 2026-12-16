@@ -57,16 +57,28 @@ fn credits_large_values() {
 
 #[test]
 fn update_visibility_request_serde_round_trip() {
-    let m = UpdateVisibilityRequest::new("private".into());
+    let m = UpdateVisibilityRequest::new(Visibility::Private);
     round_trip(&m);
-    assert_eq!(m.visibility, "private");
+    assert_eq!(
+        serde_json::to_value(&m).unwrap(),
+        json!({"visibility": "private"})
+    );
+}
+
+#[test]
+fn visibility_accepts_only_the_two_wire_values() {
+    assert_eq!(Visibility::Public.as_str(), "public");
+    assert_eq!(Visibility::Private.as_str(), "private");
+    assert_eq!(Visibility::default(), Visibility::Public);
+    assert!(serde_json::from_str::<Visibility>("\"Public\"").is_err());
+    assert!(serde_json::from_str::<Visibility>("\"hidden\"").is_err());
 }
 
 #[test]
 fn update_visibility_response_serde_round_trip() {
     let m = UpdateVisibilityResponse::new(
         "abc123".into(),
-        "public".into(),
+        Visibility::Public,
         "Visibility updated".into(),
     );
     round_trip(&m);
@@ -92,7 +104,7 @@ fn upload_response_has_visibility_and_i64_size() {
         "_links": { "self": "/api/v1/images/abc123", "delete": "/api/v1/images/abc123" }
     });
     let m: UploadResponse = serde_json::from_value(json).unwrap();
-    assert_eq!(m.visibility, "public");
+    assert_eq!(m.visibility, Visibility::Public);
     assert_eq!(m.size, 5_368_709_120);
     assert_eq!(m.is_new, Some(true));
 }
@@ -104,14 +116,14 @@ fn upload_response_constructor() {
         "hash".into(),
         "url".into(),
         vec!["p".into()],
-        "public".into(),
+        Visibility::Public,
         1024,
         "webp".into(),
         AvailableFormats::new("w".into(), "a".into(), "j".into(), "p".into(), "x".into()),
         "2024-01-01".into(),
         HateoasLinks::new("/self".into(), "/del".into()),
     );
-    assert_eq!(m.visibility, "public");
+    assert_eq!(m.visibility, Visibility::Public);
     assert_eq!(m.size, 1024);
     assert!(m.is_new.is_none());
     assert!(m.dimensions.is_none());
@@ -136,7 +148,7 @@ fn image_list_item_has_visibility_and_active_signed_url() {
         }
     });
     let m: ImageListItem = serde_json::from_value(json).unwrap();
-    assert_eq!(m.visibility, "private");
+    assert_eq!(m.visibility, Visibility::Private);
     assert_eq!(m.size, 2_147_483_648);
     let signed = m.active_signed_url.as_ref().unwrap();
     assert_eq!(signed.expires_at, 1700000000);
@@ -164,13 +176,13 @@ fn image_list_item_constructor() {
     let m = ImageListItem::new(
         "id".into(),
         "file.png".into(),
-        "public".into(),
+        Visibility::Public,
         2048,
         "2024-01-01".into(),
         "/api".into(),
         vec!["p".into()],
     );
-    assert_eq!(m.visibility, "public");
+    assert_eq!(m.visibility, Visibility::Public);
     assert!(m.active_signed_url.is_none());
     round_trip(&m);
 }
@@ -187,7 +199,7 @@ fn search_result_has_visibility_and_i64_size() {
         "url": "/api/v1/images/s1"
     });
     let m: SearchResult = serde_json::from_value(json).unwrap();
-    assert_eq!(m.visibility, "public");
+    assert_eq!(m.visibility, Visibility::Public);
     assert_eq!(m.size, 3_000_000_000);
 }
 
@@ -197,12 +209,12 @@ fn search_result_constructor() {
         "id".into(),
         "f.jpg".into(),
         vec!["p".into()],
-        "private".into(),
+        Visibility::Private,
         4096,
         "2024-01-01".into(),
         "/api".into(),
     );
-    assert_eq!(m.visibility, "private");
+    assert_eq!(m.visibility, Visibility::Private);
     assert_eq!(m.size, 4096);
     round_trip(&m);
 }
@@ -225,7 +237,7 @@ fn metadata_response_has_visibility() {
         "_links": { "self": "/s", "delete": "/d" }
     });
     let m: MetadataResponse = serde_json::from_value(json).unwrap();
-    assert_eq!(m.visibility, "private");
+    assert_eq!(m.visibility, Visibility::Private);
     assert_eq!(m.metadata.size, 5_000_000_000);
 }
 
@@ -233,7 +245,7 @@ fn metadata_response_has_visibility() {
 fn metadata_response_constructor() {
     let m = MetadataResponse::new(
         "id".into(),
-        "public".into(),
+        Visibility::Public,
         ImageMetadata::new("h".into(), "f".into(), 1024, "t".into(), "image/png".into()),
         CdnUrls::new(
             "o".into(),
@@ -245,7 +257,7 @@ fn metadata_response_constructor() {
         ),
         HateoasLinks::new("/s".into(), "/d".into()),
     );
-    assert_eq!(m.visibility, "public");
+    assert_eq!(m.visibility, Visibility::Public);
     round_trip(&m);
 }
 
@@ -347,7 +359,7 @@ fn usage_response_with_subscription_ends_at() {
     let json = json!({
         "plan": "pro",
         "plan_name": "Pro Plan",
-        "plan_status": "cancelling",
+        "plan_status": "cancelled",
         "subscription_ends_at": 1706745600_i64,
         "plan_limits": {},
         "total_images": 0,
@@ -378,7 +390,7 @@ fn usage_response_constructor() {
     let m = UsageResponse::new(
         "free".into(),
         "Free Plan".into(),
-        usage_response::PlanStatus::Active,
+        PlanStatus::Active,
         PlanLimits::new(),
         10,
         2048,
@@ -394,15 +406,24 @@ fn usage_response_constructor() {
 
 #[test]
 fn plan_status_serde() {
-    let active = usage_response::PlanStatus::Active;
+    let active = PlanStatus::Active;
     let json = serde_json::to_string(&active).unwrap();
     assert_eq!(json, "\"active\"");
 
-    let cancelling: usage_response::PlanStatus = serde_json::from_str("\"cancelling\"").unwrap();
-    assert_eq!(cancelling, usage_response::PlanStatus::Cancelling);
+    // The four values the API writes to plan_status.
+    for (wire, status) in [
+        ("active", PlanStatus::Active),
+        ("cancelled", PlanStatus::Cancelled),
+        ("expired", PlanStatus::Expired),
+        ("none", PlanStatus::None),
+    ] {
+        let parsed: PlanStatus = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+        assert_eq!(parsed, status);
+    }
 
-    let expired: usage_response::PlanStatus = serde_json::from_str("\"expired\"").unwrap();
-    assert_eq!(expired, usage_response::PlanStatus::Expired);
+    // A value added on the server later must not fail the whole usage response.
+    let unknown: PlanStatus = serde_json::from_str("\"past_due\"").unwrap();
+    assert_eq!(unknown, PlanStatus::Unknown);
 }
 
 #[test]
@@ -667,6 +688,89 @@ fn error_detail_with_path() {
 }
 
 #[test]
+fn error_detail_rate_limit_body() {
+    // The rate limiter's 429 body carries retry_after next to the usual fields.
+    let json = json!({
+        "error": {
+            "code": "RATE_LIMIT_EXCEEDED",
+            "message": "Too many requests. Please try again later.",
+            "status": 429,
+            "retry_after": 1704067260
+        }
+    });
+    let m: ErrorResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(m.error.status, 429);
+    assert_eq!(m.error.retry_after, Some(1704067260));
+    assert!(m.error.details.is_none());
+}
+
+#[test]
+fn error_detail_validation_body() {
+    let json = json!({
+        "error": {
+            "code": "VALIDATION_ERROR",
+            "message": "Request validation failed",
+            "status": 400,
+            "details": [{"path": "limit", "message": "Too big", "code": "too_big"}]
+        }
+    });
+    let m: ErrorResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(m.error.details.unwrap()[0]["path"], "limit");
+}
+
+#[test]
+fn duplicate_image_response_from_server_body() {
+    let json = json!({
+        "error": {
+            "code": "DUPLICATE_IMAGE",
+            "message": "Image with same content already exists",
+            "status": 409
+        },
+        "existing_image": {
+            "id": "a1b2c3d4e5f6a7b8",
+            "hash": "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0a1b2",
+            "url": "/john/blog/2024/cat.png",
+            "paths": ["blog/2024/cat.png"],
+            "is_new": false,
+            "size": 2048,
+            "format": "png",
+            "available_formats": {
+                "webp": "https://img-src.io/i/john/blog/2024/cat.webp",
+                "avif": "https://img-src.io/i/john/blog/2024/cat.avif",
+                "jpeg": "https://img-src.io/i/john/blog/2024/cat.jpeg",
+                "png": "https://img-src.io/i/john/blog/2024/cat.png",
+                "jxl": "https://img-src.io/i/john/blog/2024/cat.jxl"
+            },
+            "uploaded_at": "2026-12-01T00:00:00.000Z",
+            "visibility": "public",
+            "_links": {
+                "self": "/api/v1/images/a1b2c3d4e5f6a7b8",
+                "delete": "/api/v1/images/a1b2c3d4e5f6a7b8"
+            }
+        }
+    });
+    let m: DuplicateImageResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(m.error.code, "DUPLICATE_IMAGE");
+    let existing = m.existing_image.unwrap();
+    assert_eq!(existing.id, "a1b2c3d4e5f6a7b8");
+    assert_eq!(existing.is_new, Some(false));
+
+    // PATH_CONFLICT may come without existing_image.
+    let json = json!({"error": {"code": "PATH_CONFLICT", "message": "taken", "status": 409}});
+    let m: DuplicateImageResponse = serde_json::from_value(json).unwrap();
+    assert!(m.existing_image.is_none());
+}
+
+#[test]
+fn health_response_serde() {
+    let m: HealthResponse =
+        serde_json::from_value(json!({"status": "ok", "timestamp": "2026-12-16T00:00:00Z"}))
+            .unwrap();
+    assert_eq!(m.status, "ok");
+    round_trip(&m);
+}
+
+#[test]
 fn error_response_serde() {
     let m = ErrorResponse::new(ErrorDetail::new("ERR".into(), "msg".into(), 500));
     round_trip(&m);
@@ -736,10 +840,53 @@ fn update_preset_request_serde() {
 }
 
 #[test]
+fn update_preset_request_description_none_null_or_value() {
+    // None leaves the description alone: the field is omitted.
+    let keep = UpdatePresetRequest::new();
+    assert_eq!(serde_json::to_value(&keep).unwrap(), json!({}));
+
+    // Some(None) clears it: the API takes null.
+    let clear = UpdatePresetRequest {
+        description: Some(None),
+        ..UpdatePresetRequest::new()
+    };
+    assert_eq!(
+        serde_json::to_value(&clear).unwrap(),
+        json!({"description": null})
+    );
+    round_trip(&clear);
+
+    let set = UpdatePresetRequest {
+        description: Some(Some("Small square".into())),
+        ..UpdatePresetRequest::new()
+    };
+    assert_eq!(
+        serde_json::to_value(&set).unwrap(),
+        json!({"description": "Small square"})
+    );
+    round_trip(&set);
+}
+
+#[test]
 fn update_settings_request_serde() {
     let m = UpdateSettingsRequest::new();
     assert!(m.delivery_formats.is_none());
     assert!(m.default_quality.is_none());
+    round_trip(&m);
+    assert_eq!(serde_json::to_value(&m).unwrap(), json!({}));
+}
+
+#[test]
+fn update_settings_request_clears_max_dimensions_with_null() {
+    let m = UpdateSettingsRequest {
+        default_max_width: Some(None),
+        default_max_height: Some(Some(1080)),
+        ..UpdateSettingsRequest::new()
+    };
+    assert_eq!(
+        serde_json::to_value(&m).unwrap(),
+        json!({"default_max_width": null, "default_max_height": 1080})
+    );
     round_trip(&m);
 }
 
@@ -834,56 +981,9 @@ fn image_list_response_with_path_filter() {
 // Default trait
 // ============================================================
 
-#[test]
-fn models_implement_default() {
-    let _: ActiveSignedUrl = Default::default();
-    let _: Credits = Default::default();
-    let _: UpdateVisibilityRequest = Default::default();
-    let _: UpdateVisibilityResponse = Default::default();
-    let _: PlanLimits = Default::default();
-    let _: CurrentPeriod = Default::default();
-    let _: Preset = Default::default();
-    let _: CreateSignedUrlRequest = Default::default();
-    let _: SignedUrlResponse = Default::default();
-    let _: ImageMetadata = Default::default();
-    let _: UploadResponse = Default::default();
-    let _: ImageListItem = Default::default();
-    let _: SearchResult = Default::default();
-    let _: MetadataResponse = Default::default();
-    let _: UserSettings = Default::default();
-    let _: UsageResponse = Default::default();
-    let _: ErrorDetail = Default::default();
-    let _: ErrorResponse = Default::default();
-    let _: FolderItem = Default::default();
-}
-
 // ============================================================
 // Clone trait
 // ============================================================
-
-#[test]
-fn models_implement_clone() {
-    let original = Credits::new(1024, 100, 50);
-    let cloned = original.clone();
-    assert_eq!(original, cloned);
-
-    let original = UserSettings::new(
-        "id".into(),
-        "u".into(),
-        "free".into(),
-        vec![],
-        80,
-        "cover".into(),
-        "light".into(),
-        "en".into(),
-        0,
-        0,
-        0,
-        0,
-    );
-    let cloned = original.clone();
-    assert_eq!(original, cloned);
-}
 
 // ============================================================
 // Edge cases: empty/minimal JSON payloads
@@ -908,12 +1008,6 @@ fn upload_response_minimal_required_fields() {
     assert!(m.is_new.is_none());
 }
 
-#[test]
-fn usage_response_plan_status_default() {
-    let default = usage_response::PlanStatus::default();
-    assert_eq!(default, usage_response::PlanStatus::Active);
-}
-
 // ============================================================
 // Serialization: verify skip_serializing_if for Option fields
 // ============================================================
@@ -923,7 +1017,7 @@ fn optional_fields_omitted_when_none() {
     let m = ImageListItem::new(
         "id".into(),
         "f".into(),
-        "public".into(),
+        Visibility::Public,
         0,
         "t".into(),
         "u".into(),
@@ -964,7 +1058,7 @@ fn usage_response_subscription_ends_at_serialized_as_null() {
     let m = UsageResponse::new(
         "free".into(),
         "Free Plan".into(),
-        usage_response::PlanStatus::Active,
+        PlanStatus::Active,
         PlanLimits::new(),
         0,
         0,
@@ -1035,7 +1129,7 @@ fn realistic_upload_response_full() {
     assert_eq!(m.id, "img_abc123def456");
     assert_eq!(m.paths.len(), 2);
     assert_eq!(m.is_new, Some(false));
-    assert_eq!(m.visibility, "public");
+    assert_eq!(m.visibility, Visibility::Public);
     assert_eq!(m.size, 2_457_600);
     let dims = m.dimensions.as_ref().unwrap();
     assert_eq!(dims.width, 3840);
@@ -1078,7 +1172,7 @@ fn realistic_usage_response_free_plan() {
     });
     let m: UsageResponse = serde_json::from_value(json).unwrap();
     assert_eq!(m.plan, "free");
-    assert_eq!(m.plan_status, usage_response::PlanStatus::Active);
+    assert_eq!(m.plan_status, PlanStatus::Active);
     assert!(m.subscription_ends_at.is_none());
     assert_eq!(m.plan_limits.max_uploads_per_month, Some(100));
     assert_eq!(m.plan_limits.max_storage_bytes, Some(1_073_741_824));
@@ -1092,7 +1186,7 @@ fn realistic_usage_response_pro_cancelling() {
     let json = json!({
         "plan": "pro",
         "plan_name": "Pro",
-        "plan_status": "cancelling",
+        "plan_status": "cancelled",
         "subscription_ends_at": 1722470400_i64,
         "plan_limits": {
             "max_uploads_per_month": null,
@@ -1121,7 +1215,7 @@ fn realistic_usage_response_pro_cancelling() {
         }
     });
     let m: UsageResponse = serde_json::from_value(json).unwrap();
-    assert_eq!(m.plan_status, usage_response::PlanStatus::Cancelling);
+    assert_eq!(m.plan_status, PlanStatus::Cancelled);
     assert_eq!(m.subscription_ends_at, Some(1722470400));
     assert!(m.plan_limits.max_uploads_per_month.is_none());
     assert_eq!(m.credits.storage_bytes, 5_368_709_120);
@@ -1171,9 +1265,9 @@ fn realistic_image_list_response_with_signed_urls() {
     });
     let m: ImageListResponse = serde_json::from_value(json).unwrap();
     assert_eq!(m.images.len(), 2);
-    assert_eq!(m.images[0].visibility, "public");
+    assert_eq!(m.images[0].visibility, Visibility::Public);
     assert!(m.images[0].active_signed_url.is_none());
-    assert_eq!(m.images[1].visibility, "private");
+    assert_eq!(m.images[1].visibility, Visibility::Private);
     let signed = m.images[1].active_signed_url.as_ref().unwrap();
     assert_eq!(signed.expires_at, 1700100000);
     assert_eq!(m.folders.len(), 2);
@@ -1243,7 +1337,7 @@ fn realistic_metadata_response() {
     });
     let m: MetadataResponse = serde_json::from_value(json).unwrap();
     assert_eq!(m.id, "img_meta123");
-    assert_eq!(m.visibility, "public");
+    assert_eq!(m.visibility, Visibility::Public);
     assert_eq!(m.metadata.width, Some(4032));
     assert_eq!(m.metadata.height, Some(3024));
     assert_eq!(m.metadata.dominant_color, Some("ff7733".into()));
