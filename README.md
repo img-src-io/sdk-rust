@@ -87,6 +87,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | [`health_api`](https://docs.rs/img_src/latest/img_src/apis/health_api/) | `health_check` | `GET /health` |
 
 Request and response types live in [`img_src::models`](https://docs.rs/img_src/latest/img_src/models/).
+
+`delete_image_path` takes the file path as it appears after the username, for
+example `"blog/2024/photo.png"`. A path with a leading slash, an empty part
+(`"blog//photo.png"`), `.` or `..` fails with `Error::InvalidPathSegment`
+before any request is sent. Before 0.4.1 a leading slash was silently removed.
 API key management, passkeys, account deletion and subscription changes need a
 signed-in browser session, so this SDK does not include them.
 

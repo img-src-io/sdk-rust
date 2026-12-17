@@ -729,17 +729,13 @@ async fn delete_image_path_refuses_empty_and_dot_parts() {
 }
 
 #[tokio::test]
-async fn delete_image_path_drops_leading_slashes() {
-    for filepath in ["/blog/cat.png", "//blog/cat.png"] {
-        let (config, server) = serve_json(200, path_delete_body()).await;
-        images_api::delete_image_path(&config, "john", filepath)
-            .await
-            .unwrap();
-        assert_eq!(
-            server.await.unwrap().target,
-            "/api/v1/images/path/john/blog/cat.png",
-            "{filepath:?}"
-        );
+async fn delete_image_path_refuses_leading_slashes() {
+    // A leading slash is an empty first part, refused like any other empty
+    // part instead of being stripped, so the call matches the other SDKs.
+    let config = unreachable_config();
+    for filepath in ["/blog/cat.png", "//blog/cat.png", "/cat.png"] {
+        let result = images_api::delete_image_path(&config, "john", filepath).await;
+        assert_invalid_segment(result, "");
     }
 }
 
