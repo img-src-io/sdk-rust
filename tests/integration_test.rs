@@ -14,6 +14,7 @@ use img_src::models::{
     UpdateVisibilityRequest, Visibility,
 };
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 /// Valid 8x8 red PNG (314 bytes) — above API minimum of 100 bytes.
 const TINY_PNG: &[u8] = &[
@@ -72,35 +73,105 @@ fn write_temp_png() -> (tempfile::NamedTempFile, std::path::PathBuf) {
     (tmp, path)
 }
 
-/// Guard that ensures test image cleanup even on panic.
+/// Name prefix of the presets this test creates. Other SDKs' tests use their
+/// own names, so deleting leftovers with this prefix leaves their runs alone.
+const PRESET_PREFIX: &str = "__sdk_test_rust_";
+
+/// Undoes what the test changed on the account, also when it panics: deletes
+/// the image and the preset, and restores the default quality.
 struct CleanupGuard<'a> {
     config: &'a Configuration,
     image_id: Option<String>,
+    preset_name: Option<String>,
+    original_quality: Option<i32>,
 }
 
-impl<'a> Drop for CleanupGuard<'a> {
+impl Drop for CleanupGuard<'_> {
     fn drop(&mut self) {
-        if let Some(ref id) = self.image_id {
-            eprintln!("[CLEANUP] Deleting test image {id}...");
-            let config = self.config.clone();
-            let id = id.clone();
-            // Use a blocking runtime to clean up from Drop
-            let _ = std::thread::spawn(move || {
-                let rt = tokio::runtime::Runtime::new().unwrap();
-                let _ = rt.block_on(images_api::delete_image(&config, &id));
-            })
-            .join();
+        let (image_id, preset_name, quality) = (
+            self.image_id.take(),
+            self.preset_name.take(),
+            self.original_quality.take(),
+        );
+        if image_id.is_none() && preset_name.is_none() && quality.is_none() {
+            return;
         }
+        let mut config = self.config.clone();
+        // Drop cannot await, and the test's runtime may be panicking: run the
+        // cleanup on its own runtime in another thread. It needs its own client
+        // too: the pooled connections of the test's client are driven by the
+        // test's runtime, which is blocked in `join()` below, so reusing one
+        // would hang. The timeout bounds the cleanup if the API does not answer.
+        config.client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                if let Some(id) = image_id {
+                    eprintln!("[CLEANUP] deleting test image {id}");
+                    let _ = images_api::delete_image(&config, &id).await;
+                }
+                if let Some(name) = preset_name {
+                    eprintln!("[CLEANUP] deleting test preset {name}");
+                    let _ = presets_api::delete_preset(&config, &name).await;
+                }
+                if let Some(quality) = quality {
+                    eprintln!("[CLEANUP] restoring default_quality {quality}");
+                    let request = UpdateSettingsRequest {
+                        default_quality: Some(quality),
+                        ..UpdateSettingsRequest::new()
+                    };
+                    let _ = settings_api::update_settings(&config, request).await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// Runs `check` until it returns `Some`, for at most `bound`. The API is
+/// eventually consistent, so a new upload can take a moment to show in list
+/// and search; polling returns as soon as it does. The wait between attempts
+/// starts at 250 ms and doubles up to 2 s, which keeps a slow index from
+/// spending the free plan's 100 requests a minute.
+async fn poll_until<T>(
+    what: &str,
+    bound: Duration,
+    mut check: impl AsyncFnMut() -> Option<T>,
+) -> Option<T> {
+    let start = Instant::now();
+    let mut attempt = 0;
+    let mut delay = Duration::from_millis(250);
+    loop {
+        attempt += 1;
+        if let Some(found) = check().await {
+            println!(
+                "[POLL] {what}: found on attempt {attempt} after {:?}",
+                start.elapsed()
+            );
+            return Some(found);
+        }
+        if start.elapsed() >= bound {
+            println!("[POLL] {what}: not found after {attempt} attempts in {bound:?}");
+            return None;
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(2));
     }
 }
 
 #[tokio::test]
 #[ignore] // requires IMGSRC_API_KEY env var — run with: cargo test --test integration_test -- --ignored
 async fn full_integration() {
+    let started = Instant::now();
     let config = make_config();
     let mut cleanup = CleanupGuard {
         config: &config,
         image_id: None,
+        preset_name: None,
+        original_quality: None,
     };
 
     // ── 0. health_check ──────────────────────────────────────────────
@@ -153,56 +224,37 @@ async fn full_integration() {
     println!("[PASS] upload_image: id={image_id}, size={}", upload.size);
 
     // ── 4. list_images ───────────────────────────────────────────────
-    // Retry with back-off to handle eventual consistency
-    let mut found = false;
-    for attempt in 1..=5 {
-        tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
+    let list = poll_until("list_images", Duration::from_secs(15), async || {
         let list = images_api::list_images(&config, Some(100), Some(0), Some("__sdk_test"))
             .await
             .expect("list_images failed");
-        found = list.images.iter().any(|img| img.id == image_id);
-        if found {
-            println!(
-                "[PASS] list_images: total={}, found test image=true (attempt {attempt})",
-                list.total
-            );
-            break;
-        }
-        println!(
-            "[RETRY] list_images attempt {attempt}: total={}, image not found yet",
-            list.total
-        );
-    }
-    assert!(
-        found,
-        "uploaded image should appear in list_images after retries"
-    );
+        list.images
+            .iter()
+            .any(|img| img.id == image_id)
+            .then_some(list)
+    })
+    .await
+    .expect("uploaded image should appear in list_images");
+    println!("[PASS] list_images: total={}", list.total);
 
     // ── 5. search_images ─────────────────────────────────────────────
-    let mut search_found = false;
-    for attempt in 1..=5 {
-        let stem = file_name.trim_end_matches(".png");
+    let stem = file_name.trim_end_matches(".png");
+    let search = poll_until("search_images", Duration::from_secs(10), async || {
         let search = images_api::search_images(&config, stem, Some(10))
             .await
             .expect("search_images failed");
-        search_found = search.results.iter().any(|r| r.id == image_id);
-        if search_found {
-            println!(
-                "[PASS] search_images: results={}, found=true (attempt {attempt})",
-                search.total
-            );
-            break;
-        }
-        println!(
-            "[RETRY] search_images attempt {attempt}: total={}, image not found yet",
-            search.total
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
-    }
-    if !search_found {
-        println!(
-            "[WARN] search_images: image not found after retries (dev indexing delay), continuing..."
-        );
+        search
+            .results
+            .iter()
+            .any(|r| r.id == image_id)
+            .then_some(search)
+    })
+    .await;
+    match search {
+        Some(search) => println!("[PASS] search_images: results={}", search.total),
+        None => println!(
+            "[WARN] search_images: image not found within the bound (dev indexing delay), continuing..."
+        ),
     }
 
     // ── 6. get_image ─────────────────────────────────────────────────
@@ -275,7 +327,38 @@ async fn full_integration() {
             .expect("list_presets failed");
         println!("[PASS] list_presets: total={}", presets_before.total);
 
+        // A run killed before its guard ran (Ctrl-C, a CI timeout) leaves its
+        // preset behind. Delete those so they cannot pile up towards the
+        // account's preset limit, but only after 10 minutes: a younger one may
+        // belong to a run still going on the same account.
+        let now = chrono_like_now();
+        let is_leftover = |name: &str| {
+            name.strip_prefix(PRESET_PREFIX)
+                .and_then(|rest| rest.rsplit('_').next())
+                .and_then(|secs| secs.parse::<u64>().ok())
+                .is_some_and(|created| now.saturating_sub(created) > 600)
+        };
+        for leftover in presets_before
+            .presets
+            .iter()
+            .filter(|p| is_leftover(&p.name))
+        {
+            let result = presets_api::delete_preset(&config, &leftover.name).await;
+            println!(
+                "[CLEANUP] deleting leftover preset {}: {}",
+                leftover.name,
+                if result.is_ok() { "ok" } else { "failed" }
+            );
+        }
+
         // 11. create_preset
+        // A unique name, so a preset left by an interrupted run cannot make
+        // this run fail with 409.
+        let preset_name = format!(
+            "{PRESET_PREFIX}{}_{}",
+            std::process::id(),
+            chrono_like_now()
+        );
         let mut params = std::collections::HashMap::new();
         params.insert("w".to_string(), serde_json::json!(200));
         params.insert("h".to_string(), serde_json::json!(200));
@@ -283,15 +366,16 @@ async fn full_integration() {
         let preset = presets_api::create_preset(
             &config,
             CreatePresetRequest {
-                name: "__sdk_test_preset".to_string(),
+                name: preset_name.clone(),
                 description: Some("SDK integration test preset".to_string()),
                 params,
             },
         )
         .await
         .expect("create_preset failed");
+        cleanup.preset_name = Some(preset_name.clone());
         let preset_id = preset.id.clone();
-        assert_eq!(preset.name, "__sdk_test_preset");
+        assert_eq!(preset.name, preset_name);
         println!("[PASS] create_preset: id={preset_id}, name={}", preset.name);
 
         // 12. get_preset
@@ -299,7 +383,7 @@ async fn full_integration() {
             .await
             .expect("get_preset failed");
         assert_eq!(fetched.id, preset_id);
-        assert_eq!(fetched.name, "__sdk_test_preset");
+        assert_eq!(fetched.name, preset_name);
         println!(
             "[PASS] get_preset: id={}, name={}",
             fetched.id, fetched.name
@@ -323,10 +407,11 @@ async fn full_integration() {
         println!("[PASS] update_preset: description updated");
 
         // 14. delete_preset
-        let deleted = presets_api::delete_preset(&config, "__sdk_test_preset")
+        let deleted = presets_api::delete_preset(&config, &preset_name)
             .await
             .expect("delete_preset failed");
         assert!(deleted.success);
+        cleanup.preset_name = None;
         println!("[PASS] delete_preset: success={}", deleted.success);
     } else {
         println!("[SKIP] presets (10-14): requires Pro plan");
@@ -346,6 +431,7 @@ async fn full_integration() {
 
     // ── 16. update_settings ──────────────────────────────────────────
     let new_quality = if original_quality == 85 { 80 } else { 85 };
+    cleanup.original_quality = Some(original_quality);
     let updated_settings = settings_api::update_settings(
         &config,
         UpdateSettingsRequest {
@@ -372,12 +458,13 @@ async fn full_integration() {
     .await
     .expect("update_settings (revert) failed");
     assert_eq!(reverted.settings.default_quality, original_quality);
+    cleanup.original_quality = None;
     println!(
         "[PASS] update_settings (revert): default_quality → {}",
         original_quality
     );
 
-    println!("\n✅ All integration tests passed!");
+    println!("\nAll integration tests passed in {:?}", started.elapsed());
 }
 
 /// Simple timestamp for unique filenames (no chrono dependency needed).
