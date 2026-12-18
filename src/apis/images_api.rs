@@ -135,14 +135,15 @@ pub async fn delete_image(
 ///
 /// `filepath` may contain slashes; each part is encoded as its own path segment.
 /// An empty, `.` or `..` part fails with [`Error::InvalidPathSegment`] before
-/// anything is sent.
+/// anything is sent. That includes a leading slash (`"/blog/photo.png"`), whose
+/// first part is empty.
 pub async fn delete_image_path(
     configuration: &Configuration,
     username: &str,
     filepath: &str,
 ) -> Result<models::PathDeleteResponse, Error<DeleteImagePathError>> {
     let mut segments = vec!["api", "v1", "images", "path", username];
-    segments.extend(filepath.trim_start_matches('/').split('/'));
+    segments.extend(filepath.split('/'));
     let req = request(configuration, Method::DELETE, &segments)?;
     send(configuration, req).await
 }
